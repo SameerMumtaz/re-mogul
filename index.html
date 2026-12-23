@@ -40,6 +40,7 @@ const {
   useRef,
   useEffect
 } = React;
+const h = React.createElement;
 
 /* ============ THEME ============ */
 const C = {
@@ -210,6 +211,69 @@ const dateLabel = m => {
 const LARGE_EXPENSE = 8000;
 const MILESTONE = 100000000; // "Mogul" — a real, celebrated checkpoint along the way
 const GOAL = 1000000000; // "Billionaire" — the true endgame target
+
+/* The ladder: stepping stones between the starter property and a billion. Every rung is a
+   celebrated checkpoint. `ceiling` is the priciest property type brokers will show you once
+   the rung is reached, so the early rungs visibly open up bigger deals. Unlocks never
+   re-lock if net worth dips. */
+const LADDER = [{
+  nw: 1e6,
+  label: "$1M",
+  title: "Millionaire",
+  ceiling: 4e6
+}, {
+  nw: 5e6,
+  label: "$5M",
+  title: "Serious Player",
+  ceiling: 15e6
+}, {
+  nw: 10e6,
+  label: "$10M",
+  title: "Eight Figures",
+  ceiling: 30e6
+}, {
+  nw: 25e6,
+  label: "$25M",
+  title: "Big League",
+  ceiling: Infinity
+}, {
+  nw: 50e6,
+  label: "$50M",
+  title: "Institutional",
+  ceiling: Infinity
+}, {
+  nw: MILESTONE,
+  label: "$100M",
+  title: "Mogul",
+  ceiling: Infinity
+}, {
+  nw: 250e6,
+  label: "$250M",
+  title: "Titan",
+  ceiling: Infinity
+}, {
+  nw: 500e6,
+  label: "$500M",
+  title: "Half a Billion",
+  ceiling: Infinity
+}, {
+  nw: GOAL,
+  label: "$1B",
+  title: "Billionaire",
+  ceiling: Infinity
+}];
+const START_CEILING = 2500000;
+const FIRST_DEAL_REBATE = 10000;
+const ladderCeiling = s => {
+  const n = Math.min((s.milestones || []).length, LADDER.length);
+  return n === 0 ? START_CEILING : LADDER[n - 1].ceiling;
+};
+/* property types that first appear in deal flow when rung i is reached */
+const unlockedAt = i => {
+  const lo = i === 0 ? START_CEILING : LADDER[i - 1].ceiling;
+  return DEAL_TYPES.filter(t => t.priceRange[0] > lo && t.priceRange[0] <= LADDER[i].ceiling);
+};
+const netWorthOf = s => s.cash + (s.reserve || 0) + (s.escrow ? s.escrow.amount : 0) + s.properties.reduce((a, p) => a + p.value - p.loan.balance, 0) - (s.creditLine && s.creditLine.drawn || 0);
 const START_CASH = 30000;
 const START_AGE = 25;
 // Gompertz–Makeham mortality: a small age-independent hazard plus an exponentially
@@ -235,13 +299,22 @@ function defaultGameState() {
       return a;
     }, {}),
     properties: [macarthur()],
-    market: Array.from({
-      length: 7
-    }, () => genDeal(0.0663, 0, 830000, 0.0388)),
+    market: (() => {
+      // one listing you can close on day one, so the game opens with a move to make
+      const starter = genReachableDeal(START_CASH * 0.9, 0.0663, 0, 0.0388, null, true);
+      const rest = Array.from({
+        length: starter ? 6 : 7
+      }, () => genDeal(0.0663, 0, 830000, 0.0388, null, START_CEILING));
+      return starter ? [{
+        ...starter,
+        starter: true,
+        ttl: 18
+      }, ...rest] : rest;
+    })(),
     escrow: null,
     log: [{
       m: 0,
-      t: `Game start. You own the starter property and $${START_CASH.toLocaleString()} in reserves. Goal: $100,000,000 net worth. Build carefully — the cushion is thin.`,
+      t: `Game start. You own the starter property and $${START_CASH.toLocaleString()} in reserves. First objective: close a deal — your broker has a starter listing you can afford. Then climb the ladder: $1M, $5M, $10M… all the way to $1B.`,
       k: "sys"
     }],
     ach: [],
@@ -257,7 +330,10 @@ function defaultGameState() {
     mgrCandidates: [],
     brokerDeals: {},
     taxHistory: [],
-    spreadDrift: 0
+    spreadDrift: 0,
+    milestones: [],
+    firstDealDone: false,
+    hotPause: true
   };
 }
 function loadSave() {
@@ -340,6 +416,17 @@ function loadSave() {
       parsed.properties.forEach(p => {
         if (!p.insurancePlan) p.insurancePlan = "standard";
       });
+      if (!Array.isArray(parsed.milestones)) {
+        // older saves: credit the rungs already climbed, without replaying the celebrations
+        const nw0 = netWorthOf(parsed);
+        const n = Math.max(LADDER.filter(r => nw0 >= r.nw).length, parsed.billionHit ? LADDER.length : parsed.goalHit ? LADDER.findIndex(r => r.nw === MILESTONE) + 1 : 0);
+        parsed.milestones = LADDER.slice(0, n).map(r => ({
+          nw: r.nw,
+          m: null
+        }));
+      }
+      if (parsed.firstDealDone === undefined) parsed.firstDealDone = parsed.properties.some(p => !p.isMac);
+      if (parsed.hotPause === undefined) parsed.hotPause = true;
       reseedIds(parsed);
       return parsed;
     }
@@ -1355,13 +1442,55 @@ function reseedIds(s) {
   });
   s.dealSeq = dealSeq;
 }
-const genDeal = (marketRate, capShift = 0, nw = 0, treasury = 0.04, sectorCyc = null) => {
+/* A listing the player can close with the cash on hand: a small asset from a motivated
+   seller who carries part of the price (more leverage, a long amortization) and prices it
+   so coverage clears the lender's 1.10x covenant with room to spare. `safe` (the day-one
+   starter) also insists on a proven tenant with a few lease years left. */
+const genReachableDeal = (maxCash, marketRate, capShift, treasury, sectorCyc, safe = false) => {
+  for (let i = 0; i < 160; i++) {
+    const keep = dealSeq;
+    const d = genDeal(marketRate, capShift, 0, treasury, sectorCyc, 700000);
+    const t = DEAL_TYPES.find(x => x.name === d.name);
+    const ltv = Math.min(0.80, d.ltv + 0.07);
+    const maxPrice = Math.floor(maxCash / (1 - ltv + 0.02) / 5000) * 5000;
+    if (!d.valueAdd && d.sqft <= 4000 && maxPrice >= t.priceRange[0] * 0.85 && (!safe || d.tierIdx <= 2 && d.leaseYearsLeft >= 3)) {
+      const price = Math.min(d.price, maxPrice);
+      const k = price / d.price;
+      const amortYears = 25;
+      const cap = Math.max(d.cap, pmtCalc(price * ltv, d.rate, amortYears) * 12 * 1.35 / price);
+      const landlordOpexMo = d.landlordOpexMo * k;
+      const noiMo = price * cap / 12;
+      return {
+        ...d,
+        price,
+        ltv,
+        amortYears,
+        cap,
+        noiMo,
+        landlordOpexMo,
+        grossRentMo: noiMo + landlordOpexMo,
+        taxAnnual: d.taxAnnual * k,
+        insAnnual: d.insAnnual * k,
+        camAnnual: d.camAnnual * k,
+        hot: false,
+        ttl: randInt(8, 14),
+        ioYears: 0,
+        prepay: 0,
+        inReach: true
+      };
+    }
+    dealSeq = keep; // rejected candidates don't burn listing numbers
+  }
+  return null;
+};
+const genDeal = (marketRate, capShift = 0, nw = 0, treasury = 0.04, sectorCyc = null, ceiling = null) => {
   /* ---- deal flow scales with wealth: brokers only show you what you could plausibly
      close. Ceiling ≈ 3× net worth; 70% of flow clusters in your sweet spot
      (0.3×–3× NW) while 30% stays uniform so cheap levers never disappear. ---- */
   let t;
   {
-    const cap = Math.max(600000, nw * 3);
+    // which property types you see is set by the ladder rung you've reached (see LADDER)
+    const cap = ceiling != null ? ceiling : Math.max(600000, nw * 3);
     const avail = DEAL_TYPES.filter(x => x.priceRange[0] <= cap);
     if (nw <= 0 || Math.random() < 0.3) t = avail[Math.floor(Math.random() * avail.length)];else {
       const sweet = avail.filter(x => x.priceRange[1] >= nw * 0.3 && x.priceRange[0] <= nw * 3);
@@ -1382,7 +1511,10 @@ const genDeal = (marketRate, capShift = 0, nw = 0, treasury = 0.04, sectorCyc = 
      them when it's out of favor — the same mechanism that made 2021 industrial trade at
      4% caps while office of identical credit quality traded 200bps+ wider */
   const secDem = sectorCyc && typeof sectorCyc[sectorOf(t.kind)] === "number" ? sectorCyc[sectorOf(t.kind)] : 0;
-  const expectedCap = treasury + 0.018 + tier.capAdj - secDem * 0.010;
+  /* small-asset premium: few buyers chase sub-$700K deals, so they trade ~100bps wider.
+     Without it the smallest deals earned less than cash sitting in the reserve. */
+  const smallPrem = t.priceRange[1] <= 700000 ? 0.010 : 0;
+  const expectedCap = treasury + 0.018 + tier.capAdj - secDem * 0.010 + smallPrem;
   const cap = Math.max(0.030, expectedCap + capShift + (Math.random() - 0.35) * 0.024);
   let hot = cap > expectedCap + capShift + 0.009;
   const noiAnnual = price * cap;
@@ -1827,6 +1959,24 @@ function App() {
     }
     prevAchLen.current = g.ach.length;
   }, [g.ach.length]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const prevRungs = useRef((g.milestones || []).length);
+  useEffect(() => {
+    const n = (g.milestones || []).length;
+    if (n > prevRungs.current) {
+      LADDER.slice(prevRungs.current, n).forEach(r => fireToast(`🎯 ${r.label} — ${r.title}`));
+      fireConfetti();
+    }
+    prevRungs.current = n;
+  }, [(g.milestones || []).length]); // eslint-disable-line react-hooks/exhaustive-deps
+  const prevFirstDeal = useRef(!!g.firstDealDone);
+  useEffect(() => {
+    if (g.firstDealDone && !prevFirstDeal.current) {
+      fireToast(`🎯 First deal closed — +${fmt(FIRST_DEAL_REBATE)} lender rebate`);
+      fireConfetti();
+    }
+    prevFirstDeal.current = !!g.firstDealDone;
+  }, [g.firstDealDone]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (g.goalHit && !showCelebration) {
@@ -2398,7 +2548,7 @@ function App() {
         /* ---- the market widens as you grow: more brokers call a bigger fish ---- */
         const targetListings = Math.min(16, 7 + Math.floor(Math.max(0, nwNow) / 2500000));
         if (s.market.length < targetListings) {
-          const fresh = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, nwNow, s.treasury, s.sectorCycles);
+          const fresh = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, nwNow, s.treasury, s.sectorCycles, ladderCeiling(s));
           s.market.push(fresh);
           addLog(`Your deal flow is growing — new broker relationship brought: ${fresh.name} (${fmt(fresh.price)}).`, "info");
         }
@@ -2488,7 +2638,7 @@ function App() {
               addLog(`🔥 "${d.name}" (${fmt(d.price)}) got sniped by another buyer — it moved fast.`, "warn");
               unlock("sniped");
             } else addLog(`Listing "${d.name}" (${fmt(d.price)}) came off market — owner pulled it.`, "info");
-            const fresh = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, nwNow, s.treasury, s.sectorCycles);
+            const fresh = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, nwNow, s.treasury, s.sectorCycles, ladderCeiling(s));
             s.market[idx] = fresh;
             addLog(`${fresh.hot ? "🔥 HOT LISTING" : "New listing"}: ${fresh.name} — ${fmt(fresh.price)}, ${(fresh.cap * 100).toFixed(1)}% cap, ${LEASE_TYPES[fresh.leaseTypeIdx].code} lease.`, fresh.hot ? "warn" : "info");
           }
@@ -2501,7 +2651,7 @@ function App() {
           if (eligible.length && s.market.length < targetListings + 3 && Math.random() < 0.05) {
             const b = eligible[Math.floor(Math.random() * eligible.length)];
             const dealsWithB = s.brokerDeals[b.id] || 0;
-            const pocket = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, nwNow, s.treasury, s.sectorCycles);
+            const pocket = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, nwNow, s.treasury, s.sectorCycles, ladderCeiling(s));
             const extraDiscount = 0.08 + Math.min(0.07, dealsWithB * 0.01);
             pocket.price = Math.max(10000, Math.round(pocket.price * (1 - extraDiscount) / 5000) * 5000);
             pocket.hot = false;
@@ -2513,6 +2663,52 @@ function App() {
           }
         }
         for (const d of s.market) d.rate = Math.max(0.03, s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0) + LEASE_TYPES[d.leaseTypeIdx].rateAdj + (DEAL_TYPES.find(t => t.name === d.name)?.typeRateAdj || 0));
+
+        /* ---- always something within reach: if you hold real cash but can't close a single
+           listing, a broker sends one sized to your wallet (at most once every 4 months) ---- */
+        if (s.cash >= 25000 && m >= (s.nextReachMonth || 0) && !s.market.some(d => s.cash >= dealMinCash(d, s.escrow))) {
+          const fit = genReachableDeal(s.cash * 0.9, s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, s.treasury, s.sectorCycles);
+          if (fit) {
+            let swap = -1;
+            s.market.forEach((d, i) => {
+              if (!d.hot && !d.offMarket && !d.ddPending && !d.starter && (swap < 0 || d.ttl < s.market[swap].ttl)) swap = i;
+            });
+            if (swap >= 0) s.market[swap] = fit;else s.market.push(fit);
+            s.nextReachMonth = m + 4;
+            const bk = BROKERS.find(x => x.id === fit.brokerId);
+            addLog(`📬 ${bk ? bk.name : "A broker"} sent a listing in your range: ${fit.name}, ${fmt(fit.price)}. The seller carries part of the price — ${fmt(dealMinCash(fit, s.escrow))} closes it.`, "good");
+          }
+        }
+
+        /* ---- a hot listing you can actually close stops the clock, once per listing.
+           Without this +6/+12 would fast-forward straight past the best deals. ---- */
+        {
+          const inReach = s.market.filter(d => d.hot && !d.ddPending && s.cash >= dealMinCash(d, s.escrow));
+          const fresh = inReach.filter(d => !d.hotPinged).sort((a, b) => b.cap - a.cap);
+          inReach.forEach(d => {
+            d.hotPinged = true;
+          });
+          if (fresh.length && s.hotPause !== false) {
+            const d = fresh[0];
+            s.queue.push({
+              kind: "decision",
+              tone: "hot",
+              dealId: d.id,
+              title: `🔥 Hot deal in reach — ${d.name}`,
+              body: `${fmt(d.price)} at a ${(d.cap * 100).toFixed(1)}% cap · ${LEASE_TYPES[d.leaseTypeIdx].code} lease · ${CREDIT_TIERS[d.tierIdx].tier} tenant. ${fmt(dealMinCash(d, s.escrow))} closes it, and listings like this are gone in about ${d.ttl} month${d.ttl === 1 ? "" : "s"}.${fresh.length > 1 ? ` (${fresh.length - 1} more hot listing${fresh.length === 2 ? "" : "s"} in reach on the Market tab.)` : ""}`,
+              options: [{
+                label: "👀 Open the memo",
+                id: "hot-view"
+              }, {
+                label: "Pass ▸",
+                id: "hot-pass"
+              }, {
+                label: "🔕 Stop pausing for these",
+                id: "hot-mute"
+              }]
+            });
+          }
+        }
 
         /* ---- managers get poached — the good ones especially. Match with a raise or lose them. ---- */
         (s.managers || []).forEach(mg => {
@@ -2535,6 +2731,25 @@ function App() {
           }
         });
         const nw = s.cash + s.reserve + (s.escrow ? s.escrow.amount : 0) + s.properties.reduce((a, p) => a + p.value - p.loan.balance, 0) - (s.creditLine && s.creditLine.drawn || 0);
+        s.milestones = s.milestones || [];
+        while (s.milestones.length < LADDER.length && nw >= LADDER[s.milestones.length].nw) {
+          const ri = s.milestones.length,
+            rung = LADDER[ri];
+          s.milestones.push({
+            nw: rung.nw,
+            m
+          });
+          const opened = unlockedAt(ri).map(t => t.name);
+          const nextRung = LADDER[ri + 1];
+          addLog(`🎯 ${rung.label} NET WORTH — ${rung.title}.${opened.length ? ` Brokers now bring you: ${opened.join(", ")}.` : ""}`, "ach");
+          // $100M and $1B keep their own full-screen celebrations
+          if (rung.nw !== MILESTONE && rung.nw !== GOAL) s.queue.push({
+            kind: "alert",
+            tone: "good",
+            title: `🎯 ${rung.label} — ${rung.title.toUpperCase()}`,
+            body: `Net worth crossed ${rung.label} in ${dateLabel(m)}, at age ${Math.floor(START_AGE + m / 12)}.${opened.length ? ` 🔓 Brokers now bring you bigger deals: ${opened.join(", ")}.` : ""}${nextRung ? ` Next rung: ${nextRung.label}.` : ""}`
+          });
+        }
         if (!s.goalHit && nw >= MILESTONE) {
           s.goalHit = true;
           unlock("mogul");
@@ -2552,11 +2767,34 @@ function App() {
   };
 
   /* ---------- decisions / alerts ---------- */
+  const openMemo = d => {
+    setEscrowInput(String(Math.round(g.escrow ? Math.min(g.escrow.amount, d.price * (1 - d.ltv)) : 0)));
+    setModal({
+      type: "buy",
+      dealId: d.id
+    });
+    if (tab !== "market") {
+      tabScroll.current[tab] = window.scrollY;
+      setTab("market");
+    }
+  };
   const resolveDecision = id => {
+    if (id === "hot-view" && g.queue[0] && g.queue[0].dealId) {
+      const hd = g.market.find(x => x.id === g.queue[0].dealId);
+      if (hd) openMemo(hd);
+    }
     setG(prev => {
       const s = JSON.parse(JSON.stringify(prev));
       const mac = s.properties.find(p => p.isMac);
       const logs = [];
+      if (id === "hot-mute") {
+        s.hotPause = false;
+        logs.push({
+          m: s.month,
+          t: "🔕 Fast-forward no longer pauses for hot deals. Turn it back on from the Market tab.",
+          k: "info"
+        });
+      }
       if (id === "kabobs-secure") {
         s.cash -= 15000;
         if (mac) mac.kabobs.secured = true;
@@ -2608,7 +2846,7 @@ function App() {
             });
             const di = s.market.findIndex(x => x.id === d.id);
             const nwNow2 = s.cash + (s.reserve || 0) + (s.escrow ? s.escrow.amount : 0) + s.properties.reduce((a, p) => a + p.value - p.loan.balance, 0) - (s.creditLine && s.creditLine.drawn || 0);
-            if (di >= 0) s.market[di] = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, nwNow2, s.treasury, s.sectorCycles);
+            if (di >= 0) s.market[di] = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, nwNow2, s.treasury, s.sectorCycles, ladderCeiling(s));
           }
         }
       }
@@ -2982,6 +3220,15 @@ function App() {
       if (fromCash > s.cash) return prev;
       const logs = [];
       s.cash -= fromCash;
+      if (!s.firstDealDone) {
+        s.firstDealDone = true;
+        s.cash += FIRST_DEAL_REBATE;
+        logs.push({
+          m: s.month,
+          t: `🎯 First objective complete — you closed a deal. Your lender's first-closing rebate lands: +${fmt(FIRST_DEAL_REBATE)}. Next rung on the ladder: $1M net worth.`,
+          k: "ach"
+        });
+      }
       let basisReduction = 0;
       if (escrowUsed > 0) {
         s.escrow.amount -= escrowUsed;
@@ -3083,7 +3330,7 @@ function App() {
           ioDone: !(loanAmt > 0 && (d.ioYears || 0) > 0)
         }
       });
-      s.market[di] = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, s.cash + (s.reserve || 0) + (s.escrow ? s.escrow.amount : 0) + s.properties.reduce((a, p) => a + p.value - p.loan.balance, 0) - (s.creditLine && s.creditLine.drawn || 0), s.treasury, s.sectorCycles);
+      s.market[di] = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, s.cash + (s.reserve || 0) + (s.escrow ? s.escrow.amount : 0) + s.properties.reduce((a, p) => a + p.value - p.loan.balance, 0) - (s.creditLine && s.creditLine.drawn || 0), s.treasury, s.sectorCycles, ladderCeiling(s));
       const downPct = Math.round(effectiveDown / d.price * 100);
       logs.unshift({
         m: s.month,
@@ -3340,7 +3587,10 @@ function App() {
     cf -= g.ordinaryTaxThisMonth || 0; // ordinary income tax on last month's rental cash flow
     return cf;
   }, [g]);
-  const goalPct = Math.min(100, netWorth / GOAL * 100);
+  const rungsDone = Math.min((g.milestones || []).length, LADDER.length);
+  const nextRung = LADDER[rungsDone] || null;
+  const rungFloor = rungsDone > 0 ? LADDER[rungsDone - 1].nw : 0;
+  const goalPct = nextRung ? Math.max(0, Math.min(100, (netWorth - rungFloor) / (nextRung.nw - rungFloor) * 100)) : 100;
   const top = g.queue[0];
   const queueRef = useRef(null);
   /* ---- auto-pan: whenever a card that requires dismissal surfaces (or the next
@@ -3361,6 +3611,8 @@ function App() {
   }, [top && top.title, g.queue.length]);
   const nwDisplay = useAnimatedNumber(netWorth);
   const allPropsOpen = g.properties.every(isPropOpen);
+  const reachable = g.market.filter(d => !(d.ddPending && !d.ddClean) && g.cash >= dealMinCash(d, g.escrow));
+  const starterDeal = reachable.find(d => d.starter) || reachable.find(d => d.inReach) || reachable[0] || null;
   const attnCount = g.properties.filter(p => propFlags(p, g.month).length > 0).length;
   const affordable = g.market.filter(d => g.cash >= dealMinCash(d, g.escrow));
   const unreadKinds = (() => {
@@ -3772,7 +4024,21 @@ function App() {
       color: C.inkDim,
       fontSize: 11
     }
-  }, /*#__PURE__*/React.createElement("span", null, "GOAL: $1B NET WORTH", g.goalHit ? " · Mogul ✓" : ""), /*#__PURE__*/React.createElement("span", null, lastSaved ? "💾 saved · " : "", goalPct.toFixed(2), "%")), /*#__PURE__*/React.createElement("div", {
+  }, h("button", {
+    onClick: () => setModal({
+      type: "ladder"
+    }),
+    className: "mono text-left",
+    style: {
+      background: "transparent",
+      border: "none",
+      padding: 0,
+      color: C.inkDim,
+      fontSize: 11
+    }
+  }, "🪜 ", nextRung ? `NEXT RUNG: ${nextRung.label} · ${nextRung.title.toUpperCase()}` : "TOP OF THE LADDER · BILLIONAIRE", " ▸"), /*#__PURE__*/React.createElement("span", {
+    className: "whitespace-nowrap"
+  }, lastSaved ? "💾 saved · " : "", goalPct.toFixed(0), "%")), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-wrap gap-x-5 gap-y-2 mt-2"
   }, /*#__PURE__*/React.createElement(Stat, {
     label: "CASH",
@@ -3883,7 +4149,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("div", {
     style: {
       background: C.felt2,
-      border: `2px solid ${top.kind === "alert" ? C.flare : C.brass}`,
+      border: `2px solid ${top.tone ? C.gold : top.kind === "alert" ? C.flare : C.brass}`,
       borderRadius: 10,
       padding: 16
     }
@@ -3892,7 +4158,7 @@ function App() {
   }, /*#__PURE__*/React.createElement("div", {
     className: "disp text-xl font-extrabold",
     style: {
-      color: top.kind === "alert" ? C.flare : C.brass
+      color: top.tone ? C.gold : top.kind === "alert" ? C.flare : C.brass
     }
   }, top.title), g.queue.length > 1 && /*#__PURE__*/React.createElement("div", {
     className: "mono text-xs px-2 py-1",
@@ -3923,17 +4189,51 @@ function App() {
     className: "mono text-sm px-3 py-2",
     style: {
       background: C.felt3,
-      color: C.flare,
-      border: `1px solid ${C.flare}`,
+      color: top.tone ? C.gold : C.flare,
+      border: `1px solid ${top.tone ? C.gold : C.flare}`,
       borderRadius: 6
     }
-  }, "Acknowledge ▸")))), /*#__PURE__*/React.createElement("div", {
+  }, top.tone === "good" ? "Onward ▸" : "Acknowledge ▸")))), /*#__PURE__*/React.createElement("div", {
     className: "max-w-5xl mx-auto px-4 py-5 grid grid-cols-1 lg:grid-cols-3 gap-5"
   }, /*#__PURE__*/React.createElement("div", {
     className: `lg:col-span-2 flex-col gap-5 ${tab === "ledger" ? "hidden lg:flex" : "flex"}`
   }, /*#__PURE__*/React.createElement("div", {
     className: tab === "portfolio" ? "" : "hidden lg:block"
-  }, /*#__PURE__*/React.createElement(SectionHead, {
+  }, !g.firstDealDone && h("div", {
+    className: "mb-4",
+    style: {
+      background: C.felt2,
+      border: `2px solid ${C.gold}`,
+      borderRadius: 10,
+      padding: 14
+    }
+  }, h("div", {
+    className: "mono",
+    style: {
+      fontSize: 10,
+      color: C.gold,
+      letterSpacing: "0.12em"
+    }
+  }, "🎯 FIRST OBJECTIVE"), h("div", {
+    className: "disp font-extrabold text-xl",
+    style: {
+      color: C.ink
+    }
+  }, "CLOSE YOUR FIRST DEAL"), h("div", {
+    className: "mono text-xs mt-1",
+    style: {
+      color: C.inkDim
+    }
+  }, starterDeal ? `Your broker has a listing you can close with the cash you have: ${starterDeal.name}, ${fmt(starterDeal.price)} — ${fmt(dealMinCash(starterDeal, g.escrow))} to close. Buy it and your lender rebates ${fmt(FIRST_DEAL_REBATE)}.` : `Nothing is in reach right now. Advance a month or two — once you hold about $25K in cash a broker sends a listing in your range. Your first closing earns a ${fmt(FIRST_DEAL_REBATE)} lender rebate.`), starterDeal && h("button", {
+    onClick: () => openMemo(starterDeal),
+    className: "disp font-extrabold px-4 py-2 mt-3",
+    style: {
+      background: C.gold,
+      color: "#1A1408",
+      border: "none",
+      borderRadius: 8
+    }
+  }, "SEE THE LISTING ▸")), /*#__PURE__*/React.createElement(SectionHead, {
     label: `PORTFOLIO · ${g.properties.length} DEED${g.properties.length === 1 ? "" : "S"}`,
     right: g.properties.length > 1 && /*#__PURE__*/React.createElement("button", {
       onClick: () => setOpenProps(Object.fromEntries(g.properties.map(p => [p.id, !allPropsOpen]))),
@@ -3995,7 +4295,19 @@ function App() {
     style: {
       color: C.inkDim
     }
-  }, "🔥 marked listings move fast · loan rate & leverage shift with lease type and property risk"), g.escrow && /*#__PURE__*/React.createElement("div", {
+  }, "🔥 marked listings move fast · loan rate & leverage shift with lease type and property risk"), h("button", {
+    onClick: () => setG(prev => ({
+      ...prev,
+      hotPause: prev.hotPause === false
+    })),
+    className: "mono text-xs mb-2 px-2 py-1 text-left",
+    style: {
+      background: "transparent",
+      color: g.hotPause === false ? C.inkDim : C.gold,
+      border: `1px solid ${g.hotPause === false ? C.line : C.brassDim}`,
+      borderRadius: 6
+    }
+  }, g.hotPause === false ? "🔕 Hot-deal pause is OFF — tap to turn it on" : "🔔 Fast-forward pauses for hot deals you can afford — tap to turn off"), g.escrow && /*#__PURE__*/React.createElement("div", {
     className: "mono text-xs mb-1 lg:hidden",
     style: {
       color: C.brass
@@ -4134,6 +4446,10 @@ function App() {
   }), modal.type === "treasury" && /*#__PURE__*/React.createElement(TreasuryModal, {
     g: g,
     close: () => setModal(null)
+  }), modal.type === "ladder" && h(LadderModal, {
+    g,
+    netWorth,
+    close: () => setModal(null)
   }))), /*#__PURE__*/React.createElement("nav", {
     className: "lg:hidden",
     "aria-label": "Sections",
@@ -4229,6 +4545,86 @@ function App() {
 }
 
 /* ============ SUBCOMPONENTS ============ */
+function LadderModal({
+  g,
+  netWorth,
+  close
+}) {
+  const done = Math.min((g.milestones || []).length, LADDER.length);
+  return h("div", null, h("div", {
+    className: "disp font-extrabold text-2xl",
+    style: {
+      color: C.brass
+    }
+  }, "🪜 THE LADDER"), h("div", {
+    className: "mono text-xs mt-1",
+    style: {
+      color: C.inkDim
+    }
+  }, "Every rung is a checkpoint. The early ones widen what brokers will show you, and unlocks never re-lock."), h("div", {
+    className: "flex flex-col gap-2 mt-3"
+  }, LADDER.map((r, i) => {
+    const hit = i < done,
+      next = i === done;
+    const rec = hit ? g.milestones[i] : null;
+    const opened = unlockedAt(i);
+    const floor = i === 0 ? 0 : LADDER[i - 1].nw;
+    const pct = Math.max(0, Math.min(100, (netWorth - floor) / (r.nw - floor) * 100));
+    const tint = hit ? C.sprout : next ? C.gold : C.line;
+    return h("div", {
+      key: r.nw,
+      style: {
+        background: C.felt3,
+        border: `1px solid ${tint}`,
+        borderRadius: 8,
+        padding: "8px 10px",
+        opacity: hit || next ? 1 : 0.72
+      }
+    }, h("div", {
+      className: "flex items-baseline justify-between gap-2"
+    }, h("div", {
+      className: "disp font-extrabold text-lg",
+      style: {
+        color: hit ? C.sprout : next ? C.gold : C.ink
+      }
+    }, hit ? "✓ " : next ? "▸ " : "", r.label, " · ", r.title.toUpperCase()), h("div", {
+      className: "mono whitespace-nowrap",
+      style: {
+        fontSize: 10,
+        color: C.inkDim
+      }
+    }, hit ? rec && rec.m != null ? `${dateLabel(rec.m)} · age ${Math.floor(START_AGE + rec.m / 12)}` : "reached" : next ? `${pct.toFixed(0)}% there` : "")), opened.length > 0 && h("div", {
+      className: "mono mt-1",
+      style: {
+        fontSize: 11,
+        color: C.inkDim
+      }
+    }, hit ? "🔓 " : "🔒 ", opened.map(t => `${t.emoji} ${t.name}`).join(" · ")), next && h("div", {
+      style: {
+        height: 4,
+        background: C.felt,
+        borderRadius: 2,
+        marginTop: 6,
+        overflow: "hidden"
+      }
+    }, h("div", {
+      style: {
+        width: pct + "%",
+        height: "100%",
+        background: C.gold
+      }
+    })));
+  })), h("button", {
+    onClick: close,
+    className: "mono text-sm px-3 py-2 mt-4",
+    style: {
+      background: C.felt3,
+      color: C.ink,
+      border: `1px solid ${C.line}`,
+      borderRadius: 6
+    }
+  }, "Close"));
+}
 function MogulMark() {
   return /*#__PURE__*/React.createElement("svg", {
     width: "34",
@@ -4306,7 +4702,7 @@ function Splash({
     style: {
       color: C.inkDim
     }
-  }, "Start with one property, $30K, and a dream. Build toward a $100,000,000 empire — pay down debt, ride out vacancies, chase hot deals, and don't miss a rate reset."), /*#__PURE__*/React.createElement("button", {
+  }, "Start with one property, $30K, and a dream. Climb the ladder — $1M, $10M, $100M, $1B — as you pay down debt, ride out vacancies, chase hot deals, and never miss a rate reset."), /*#__PURE__*/React.createElement("button", {
     onClick: onStart,
     className: "disp font-extrabold px-8 py-3 mt-6",
     style: {
@@ -4881,7 +5277,20 @@ function DealCard({
       padding: "2px 6px",
       borderRadius: 4
     }
-  }, "🤝 OFF-MARKET"), d.ddPending && /*#__PURE__*/React.createElement("div", {
+  }, "🤝 OFF-MARKET"), (d.starter || d.inReach) && h("div", {
+    className: "mono",
+    style: {
+      position: "absolute",
+      top: -9,
+      right: 10,
+      background: C.sprout,
+      color: "#0E2219",
+      fontSize: 9,
+      fontWeight: 700,
+      padding: "2px 6px",
+      borderRadius: 4
+    }
+  }, d.starter ? "⭐ STARTER DEAL" : "🎯 IN YOUR RANGE"), d.ddPending && /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
       position: "absolute",

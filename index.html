@@ -315,6 +315,15 @@ const fileRun = rec => {
   } catch (e) {}
   return kept;
 };
+/* The ledger keeps your own events and market chatter on separate budgets, so a busy
+   listing market can never push a renewal or a repair out of the book. */
+const logKeeper = () => {
+  let own = 0,
+    mkt = 0;
+  return l => l.c === "mkt" ? mkt++ < 30 : own++ < 70;
+};
+/* categorise lines written before the ledger was split */
+const logCatOf = t => /^(🔥 HOT LISTING|New listing|Listing "|🔥 "|Your deal flow is growing|📬 )|pocket listing/.test(t) ? "mkt" : /^(🏦|⚠️ Yield curve|Yield curve|📈 BOOM|📉 Recession begins|Boom cooled|Boom flipped|🌤️|Fed commentary spooks|Cooler inflation print)| shift — /.test(t) ? "macro" : null;
 const netWorthOf = s => s.cash + (s.reserve || 0) + (s.escrow ? s.escrow.amount : 0) + s.properties.reduce((a, p) => a + p.value - p.loan.balance, 0) - (s.creditLine && s.creditLine.drawn || 0);
 const START_CASH = 30000;
 const START_AGE = 25;
@@ -376,6 +385,7 @@ function defaultGameState() {
     milestones: [],
     firstDealDone: false,
     hotPause: true,
+    logSplit: true,
     runId: newRunId(),
     peakNW: 0,
     peakMonth: 0,
@@ -477,6 +487,13 @@ function loadSave() {
       }
       if (parsed.firstDealDone === undefined) parsed.firstDealDone = parsed.properties.some(p => !p.isMac);
       if (parsed.hotPause === undefined) parsed.hotPause = true;
+      if (!parsed.logSplit) {
+        parsed.log.forEach(l => {
+          const c = l.c || logCatOf(l.t || "");
+          if (c) l.c = c;
+        });
+        parsed.logSplit = true;
+      }
       if (!parsed.runId) parsed.runId = newRunId();
       if (!parsed.stats) parsed.stats = {
         bought: parsed.properties.filter(p => !p.isMac).length,
@@ -2039,6 +2056,17 @@ function App() {
   /* ---- phone/tablet layout: one section at a time behind a bottom tab bar.
      At lg+ the tab bar is hidden and every section shows side by side, as before. ---- */
   const [tab, setTab] = useState("portfolio");
+  const [logView, setLogView] = useState("own"); // ledger filter: own | mkt | all
+  const [gloss, setGloss] = useState(null); // glossary term being explained
+  openGloss = setGloss;
+  useEffect(() => {
+    if (!gloss) return;
+    const onKey = e => {
+      if (e.key === "Escape") setGloss(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [gloss]);
   const tabScroll = useRef({});
   const switchTab = next => {
     if (next === tab) {
@@ -2194,7 +2222,13 @@ function App() {
     setG(prev => {
       const s = JSON.parse(JSON.stringify(prev));
       const logs = [];
-      const addLog = (t, k = "info") => logs.push({
+      // c: "mkt" = listings coming and going, "macro" = economy news; untagged = your own events
+      const addLog = (t, k = "info", c) => logs.push(c ? {
+        m: s.month,
+        t,
+        k,
+        c
+      } : {
         m: s.month,
         t,
         k
@@ -2249,7 +2283,7 @@ function App() {
         let shock = 0;
         if (Math.random() < 0.035) {
           shock = (Math.random() < 0.5 ? -1 : 1) * (0.001 + Math.random() * 0.0016);
-          addLog(shock > 0 ? "Fed commentary spooks the bond market — yields tick up sharply." : "Cooler inflation print — yields ease sharply.", "warn");
+          addLog(shock > 0 ? "Fed commentary spooks the bond market — yields tick up sharply." : "Cooler inflation print — yields ease sharply.", "warn", "macro");
         }
         s.treasury = Math.min(0.08, Math.max(0.015, s.treasury + reversion + noise + shock));
         (s.treasuryHistory = s.treasuryHistory || []).push(s.treasury);
@@ -2268,14 +2302,14 @@ function App() {
           if (s.regime === "recession") {
             if ((s.tightening || 0) > 0) {
               s.tightening = 0;
-              addLog("🏦 The Fed abandoned tightening and began cutting into the downturn.", "info");
+              addLog("🏦 The Fed abandoned tightening and began cutting into the downturn.", "info", "macro");
             }
           } else if ((s.tightening || 0) > 0) {
             s.tightening -= 1;
-            if (s.tightening === 0) addLog("🏦 Fed tightening cycle ended — short rates easing back down. A soft landing, this time.", "good");
+            if (s.tightening === 0) addLog("🏦 Fed tightening cycle ended — short rates easing back down. A soft landing, this time.", "good", "macro");
           } else if (Math.random() < 0.024) {
             s.tightening = randInt(12, 28);
-            addLog("🏦 The Fed has begun a tightening cycle — short-term rates are heading up. Watch the curve.", "warn");
+            addLog("🏦 The Fed has begun a tightening cycle — short-term rates are heading up. Watch the curve.", "warn", "macro");
           }
           const stance = s.regime === "recession" ? POLICY_STANCE.recession : (s.tightening || 0) > 0 ? TIGHTENING_STANCE : POLICY_STANCE[s.regime] != null ? POLICY_STANCE[s.regime] : POLICY_STANCE.expansion;
           const target = s.treasury + stance;
@@ -2288,9 +2322,9 @@ function App() {
           s.invertedMonths = invertedNow ? (s.invertedMonths || 0) + 1 : 0;
           if (invertedNow && !wasInverted) {
             alert("📉 YIELD CURVE INVERTED", `The 2-year Treasury (${(s.shortRate * 100).toFixed(2)}%) has risen above the 5-year (${(s.treasury * 100).toFixed(2)}%). Historically an inverted curve has preceded most recessions by 6-18 months. Recession odds are now elevated — tighten underwriting, keep cash, and watch for distress to hit the market.`);
-            addLog("⚠️ Yield curve inverted — the bond market is pricing a slowdown.", "warn");
+            addLog("⚠️ Yield curve inverted — the bond market is pricing a slowdown.", "warn", "macro");
           } else if (!invertedNow && wasInverted) {
-            addLog("Yield curve un-inverted — the short end has come back below the long end.", "info");
+            addLog("Yield curve un-inverted — the short end has come back below the long end.", "info", "macro");
           }
         }
 
@@ -2314,7 +2348,7 @@ function App() {
             const [text, dir] = opts[Math.floor(Math.random() * opts.length)];
             const mag = 0.25 + Math.random() * 0.35;
             s.sectorCycles[k] = Math.max(-1, Math.min(1, (s.sectorCycles[k] || 0) + dir * mag));
-            addLog(`${SECTORS[k].emoji} ${SECTORS[k].label} shift — ${text}.`, dir > 0 ? "good" : "warn");
+            addLog(`${SECTORS[k].emoji} ${SECTORS[k].label} shift — ${text}.`, dir > 0 ? "good" : "warn", "macro");
           }
         }
 
@@ -2331,29 +2365,29 @@ function App() {
             if (rr < boomOdds) {
               s.regime = "boom";
               s.treasuryMean = Math.min(0.06, s.treasuryMean + 0.005);
-              addLog("📈 BOOM TIMES — DFW is running hot: values climbing, tenants flush, cap rates compressing. Sellers know it too.", "good");
+              addLog("📈 BOOM TIMES — DFW is running hot: values climbing, tenants flush, cap rates compressing. Sellers know it too.", "good", "macro");
             } else if (rr < boomOdds + recOdds) {
               s.regime = "recession";
               s.treasuryMean = Math.max(0.025, s.treasuryMean - 0.01);
               alert("📉 RECESSION", `The economy rolled over. Values slipping, tenants shakier, vacancies run longer — but distressed deals are about to hit the market cheap.${(s.invertedMonths || 0) >= 3 ? " The inverted curve called this one." : ""}`);
-              addLog("📉 Recession begins — batten down.", "bad");
+              addLog("📉 Recession begins — batten down.", "bad", "macro");
             }
           } else if (s.regime === "boom") {
             const coolOdds = 0.06,
               bustOdds = 0.03 + invBoost;
             if (rr < coolOdds) {
               s.regime = "expansion";
-              addLog("Boom cooled into a normal expansion. No crash — this time.", "info");
+              addLog("Boom cooled into a normal expansion. No crash — this time.", "info", "macro");
             } else if (rr < coolOdds + bustOdds) {
               s.regime = "recession";
               s.treasuryMean = Math.max(0.025, s.treasuryMean - 0.01);
               alert("📉 BOOM → BUST", "The party ended fast. Values falling, tenants under stress, credit tightening across the board.");
-              addLog("Boom flipped straight into recession.", "bad");
+              addLog("Boom flipped straight into recession.", "bad", "macro");
             }
           } else if (s.regime === "recession") {
             if (rr < 0.08) {
               s.regime = "expansion";
-              addLog("🌤️ Recession over — the market found its footing. Values and tenant health normalizing.", "good");
+              addLog("🌤️ Recession over — the market found its footing. Values and tenant health normalizing.", "good", "macro");
             }
           }
         }
@@ -2719,7 +2753,7 @@ function App() {
         if (s.market.length < targetListings) {
           const fresh = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, nwNow, s.treasury, s.sectorCycles, ladderCeiling(s));
           s.market.push(fresh);
-          addLog(`Your deal flow is growing — new broker relationship brought: ${fresh.name} (${fmt(fresh.price)}).`, "info");
+          addLog(`Your deal flow is growing — new broker relationship brought: ${fresh.name} (${fmt(fresh.price)}).`, "info", "mkt");
         }
         s.market.forEach((d, idx) => {
           /* ---- due diligence resolves on schedule; once resolved (report is in, whether
@@ -2804,12 +2838,12 @@ function App() {
           d.ttl -= 1;
           if (d.ttl <= 0) {
             if (d.hot) {
-              addLog(`🔥 "${d.name}" (${fmt(d.price)}) got sniped by another buyer — it moved fast.`, "warn");
+              addLog(`🔥 "${d.name}" (${fmt(d.price)}) got sniped by another buyer — it moved fast.`, "warn", "mkt");
               unlock("sniped");
-            } else addLog(`Listing "${d.name}" (${fmt(d.price)}) came off market — owner pulled it.`, "info");
+            } else addLog(`Listing "${d.name}" (${fmt(d.price)}) came off market — owner pulled it.`, "info", "mkt");
             const fresh = genDeal(s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0), (REGIMES[s.regime] || REGIMES.expansion).capShift, nwNow, s.treasury, s.sectorCycles, ladderCeiling(s));
             s.market[idx] = fresh;
-            addLog(`${fresh.hot ? "🔥 HOT LISTING" : "New listing"}: ${fresh.name} — ${fmt(fresh.price)}, ${(fresh.cap * 100).toFixed(1)}% cap, ${LEASE_TYPES[fresh.leaseTypeIdx].code} lease.`, fresh.hot ? "warn" : "info");
+            addLog(`${fresh.hot ? "🔥 HOT LISTING" : "New listing"}: ${fresh.name} — ${fmt(fresh.price)}, ${(fresh.cap * 100).toFixed(1)}% cap, ${LEASE_TYPES[fresh.leaseTypeIdx].code} lease.`, fresh.hot ? "warn" : "info", "mkt");
           }
         });
 
@@ -2828,7 +2862,7 @@ function App() {
             pocket.offMarket = true;
             pocket.brokerId = b.id;
             s.market.push(pocket);
-            addLog(`🤝 ${b.name} (${b.firm}) brought you an off-market pocket listing — ${pocket.name}, ${fmt(pocket.price)}. Loyalty pays.`, "good");
+            addLog(`🤝 ${b.name} (${b.firm}) brought you an off-market pocket listing — ${pocket.name}, ${fmt(pocket.price)}. Loyalty pays.`, "good", "mkt");
           }
         }
         for (const d of s.market) d.rate = Math.max(0.03, s.treasury + 0.0180 + (REGIMES[s.regime] || REGIMES.expansion).spreadShift + (s.spreadDrift || 0) + LEASE_TYPES[d.leaseTypeIdx].rateAdj + (DEAL_TYPES.find(t => t.name === d.name)?.typeRateAdj || 0));
@@ -2845,7 +2879,7 @@ function App() {
             if (swap >= 0) s.market[swap] = fit;else s.market.push(fit);
             s.nextReachMonth = m + 4;
             const bk = BROKERS.find(x => x.id === fit.brokerId);
-            addLog(`📬 ${bk ? bk.name : "A broker"} sent a listing in your range: ${fit.name}, ${fmt(fit.price)}. The seller carries part of the price — ${fmt(dealMinCash(fit, s.escrow))} closes it.`, "good");
+            addLog(`📬 ${bk ? bk.name : "A broker"} sent a listing in your range: ${fit.name}, ${fmt(fit.price)}. The seller carries part of the price — ${fmt(dealMinCash(fit, s.escrow))} closes it.`, "good", "mkt");
           }
         }
 
@@ -2992,7 +3026,7 @@ function App() {
           addLog("💎 $1,000,000,000 NET WORTH. Billion-dollar empire. (Keep playing!)", "ach");
         }
       }
-      s.log = [...logs.reverse(), ...s.log].slice(0, 70);
+      s.log = [...logs.reverse(), ...s.log].filter(logKeeper());
       return s;
     });
   };
@@ -3272,7 +3306,7 @@ function App() {
       }
       s.queue.shift();
       if (followUps.length) s.queue.unshift(...followUps);
-      s.log = [...logs, ...s.log].slice(0, 70);
+      s.log = [...logs, ...s.log].filter(logKeeper());
       return s;
     });
   };
@@ -3320,7 +3354,7 @@ function App() {
           });
         }
       }
-      s.log = [...logs, ...s.log].slice(0, 70);
+      s.log = [...logs, ...s.log].filter(logKeeper());
       return s;
     });
     setModal(null);
@@ -3338,7 +3372,7 @@ function App() {
           m: s.month,
           t: `Stowed ${fmt(amt)} into the reserve account.`,
           k: "info"
-        }, ...s.log].slice(0, 70);
+        }, ...s.log].filter(logKeeper());
       } else {
         if (amt > s.reserve) return prev;
         s.reserve -= amt;
@@ -3347,7 +3381,7 @@ function App() {
           m: s.month,
           t: `Pulled ${fmt(amt)} from reserve back to operating cash.`,
           k: "info"
-        }, ...s.log].slice(0, 70);
+        }, ...s.log].filter(logKeeper());
       }
       if (s.cash + s.reserve >= 500000 && !s.ach.includes("warchest")) {
         s.ach.push("warchest");
@@ -3355,7 +3389,7 @@ function App() {
           m: s.month,
           t: ACH_DEFS.warchest,
           k: "ach"
-        }, ...s.log].slice(0, 70);
+        }, ...s.log].filter(logKeeper());
       }
       return s;
     });
@@ -3377,14 +3411,14 @@ function App() {
         m: s.month,
         t: `Hired ${c.name} as a property manager — ${(c.feePct * 100).toFixed(1)}% of collected rent. Assign properties to put them to work.`,
         k: "good"
-      }, ...s.log].slice(0, 70);
+      }, ...s.log].filter(logKeeper());
       if (!s.ach.includes("delegator")) {
         s.ach.push("delegator");
         s.log = [{
           m: s.month,
           t: ACH_DEFS.delegator,
           k: "ach"
-        }, ...s.log].slice(0, 70);
+        }, ...s.log].filter(logKeeper());
       }
       return s;
     });
@@ -3410,7 +3444,7 @@ function App() {
         m: s.month,
         t: `Let ${mg.name} go${sev > 0 ? ` — ${fmt(sev)} severance` : ""}. Their properties are self-managed again.`,
         k: "warn"
-      }, ...s.log].slice(0, 70);
+      }, ...s.log].filter(logKeeper());
       return s;
     });
   };
@@ -3439,7 +3473,7 @@ function App() {
       const s = JSON.parse(JSON.stringify(prev));
       const logs = [];
       if (!applySale(s, propId, mode, logs)) return prev;
-      s.log = [...logs, ...s.log].slice(0, 70);
+      s.log = [...logs, ...s.log].filter(logKeeper());
       return s;
     });
     setModal(null);
@@ -3462,7 +3496,7 @@ function App() {
         m: s.month,
         t: `🔍 Ordered due diligence on ${d.name} — ${fmt(earnest)} earnest money at risk. Report expected ${dateLabel(d.ddMonth)}.`,
         k: "info"
-      }, ...s.log].slice(0, 70);
+      }, ...s.log].filter(logKeeper());
       return s;
     });
   };
@@ -3480,7 +3514,7 @@ function App() {
         m: s.month,
         t: `Paid ${fmt(cost)} for a reference check on ${c.name} — estimated skill ~${Math.round(c.skillHint * 100)}%.`,
         k: "info"
-      }, ...s.log].slice(0, 70);
+      }, ...s.log].filter(logKeeper());
       return s;
     });
   };
@@ -3643,7 +3677,7 @@ function App() {
       }
       s.brokerDeals = s.brokerDeals || {};
       if (d.brokerId) s.brokerDeals[d.brokerId] = (s.brokerDeals[d.brokerId] || 0) + 1;
-      s.log = [...logs, ...s.log].slice(0, 70);
+      s.log = [...logs, ...s.log].filter(logKeeper());
       return s;
     });
     setModal(null);
@@ -3696,7 +3730,7 @@ function App() {
         t: msg,
         k: "good"
       });
-      s.log = [...logs, ...s.log].slice(0, 70);
+      s.log = [...logs, ...s.log].filter(logKeeper());
       return s;
     });
     setModal(null);
@@ -3740,7 +3774,7 @@ function App() {
           k: "warn"
         });
       }
-      s.log = [...logs, ...s.log].slice(0, 70);
+      s.log = [...logs, ...s.log].filter(logKeeper());
       return s;
     });
     setModal(null);
@@ -3801,7 +3835,7 @@ function App() {
         m: s.month,
         t: `🔨 ${scope.label} funded at ${p.name} — ${fmt(p.rehabCost)} into the buildout${ddVerified ? " (DD-verified, no overrun risk)" : ""}, targeting ${fmt(p.stabilizedValue)} stabilized. Lease-up est. ${dateLabel(p.darkUntil)}.`,
         k: "good"
-      }, ...s.log].slice(0, 70);
+      }, ...s.log].filter(logKeeper());
       return s;
     });
   };
@@ -3818,7 +3852,7 @@ function App() {
         m: s.month,
         t: `🛡 ${p.name} switched to ${pl.label} coverage — premiums ×${pl.premMult}, your share of repair bills ×${pl.eventMult}.`,
         k: "info"
-      }, ...s.log].slice(0, 70);
+      }, ...s.log].filter(logKeeper());
       return s;
     });
   };
@@ -3864,7 +3898,7 @@ function App() {
           k: "good"
         });
       }
-      s.log = [...logs, ...s.log].slice(0, 70);
+      s.log = [...logs, ...s.log].filter(logKeeper());
       return s;
     });
     setClAmt("");
@@ -3913,8 +3947,10 @@ function App() {
   const affordable = g.market.filter(d => g.cash >= dealMinCash(d, g.escrow));
   const unreadKinds = (() => {
     const i = g.log.findIndex(l => logSig(l) === seenLog);
-    return (i < 0 ? g.log : g.log.slice(0, i)).map(l => l.k);
+    // listings coming and going never light the Ledger dot
+    return (i < 0 ? g.log : g.log.slice(0, i)).filter(l => l.c !== "mkt").map(l => l.k);
   })();
+  const shownLog = g.log.filter(l => logView === "all" || (logView === "mkt" ? l.c === "mkt" || l.c === "macro" : l.c !== "mkt"));
   const ledgerDot = tab === "ledger" ? null : unreadKinds.includes("bad") ? C.flare : unreadKinds.includes("warn") ? C.gold : unreadKinds.some(k => k === "good" || k === "ach") ? C.sprout : null;
   const tabDefs = [{
     id: "portfolio",
@@ -3990,6 +4026,11 @@ function App() {
         .disp { overflow-wrap: break-word; }
         .hdr-scroll { scrollbar-width: none; -webkit-overflow-scrolling: touch; }
         .hdr-scroll::-webkit-scrollbar { display: none; }
+        .term { border-bottom: 1px dotted currentColor; cursor: help; }
+        .term-badge { cursor: help; border-style: dashed !important; }
+        .term:focus-visible, .term-badge:focus-visible { outline: 2px solid ${C.brass}; outline-offset: 2px; }
+        .modal-card.has-foot { padding-bottom: 0 !important; }
+        .memo-foot { position: sticky; bottom: 0; margin: 14px -20px 0; padding: 10px 20px 14px; background: ${C.felt2}; border-top: 1px solid ${C.line}; border-radius: 0 0 12px 12px; box-shadow: 0 -10px 18px rgba(10,20,15,0.65); z-index: 2; }
       `), /*#__PURE__*/React.createElement("div", {
     style: {
       position: "fixed",
@@ -4563,7 +4604,9 @@ function App() {
     style: {
       color: C.brass
     }
-  }, "🔁 1031 escrow ", fmt(g.escrow.amount), " · ", Math.max(0, g.escrow.deadline - g.month), "mo left to redeploy"), /*#__PURE__*/React.createElement("div", {
+  }, "🔁 ", h(Term, {
+    k: "x1031"
+  }, "1031 escrow"), " ", fmt(g.escrow.amount), " · ", Math.max(0, g.escrow.deadline - g.month), "mo left to redeploy"), /*#__PURE__*/React.createElement("div", {
     className: "grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 mt-2"
   }, g.market.map((d, i) => /*#__PURE__*/React.createElement("div", {
     key: d.id,
@@ -4588,10 +4631,29 @@ function App() {
     className: `flex-col gap-5 ${tab === "ledger" ? "flex" : "hidden lg:flex"}`
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement(SectionHead, {
     label: "THE LEDGER"
-  }), /*#__PURE__*/React.createElement("div", {
+  }), h("div", {
+    className: "flex gap-1 mt-2",
+    role: "tablist",
+    "aria-label": "Ledger filter"
+  }, [["own", "YOUR EMPIRE"], ["mkt", "MARKET WIRE"], ["all", "ALL"]].map(([id, label]) => h("button", {
+    key: id,
+    role: "tab",
+    "aria-selected": logView === id,
+    onClick: () => setLogView(id),
+    className: "mono px-2.5 py-1.5",
+    style: {
+      fontSize: 11,
+      fontWeight: 600,
+      letterSpacing: "0.04em",
+      background: logView === id ? C.brass : C.felt3,
+      color: logView === id ? "#1A1408" : C.inkDim,
+      border: `1px solid ${logView === id ? C.brass : C.line}`,
+      borderRadius: 6
+    }
+  }, label))), /*#__PURE__*/React.createElement("div", {
     ref: logRef,
     className: "mt-2 flex flex-col gap-1 lg:pr-1 lg:overflow-y-auto lg:max-h-[420px]"
-  }, g.log.map((l, i) => /*#__PURE__*/React.createElement("div", {
+  }, shownLog.map((l, i) => /*#__PURE__*/React.createElement("div", {
     key: i,
     className: "mono text-xs px-2 py-1.5",
     style: {
@@ -4604,7 +4666,12 @@ function App() {
     style: {
       color: C.inkDim
     }
-  }, dateLabel(l.m), " · "), l.t)))), g.ach.length > 0 && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement(SectionHead, {
+  }, dateLabel(l.m), " · "), l.t)), shownLog.length === 0 && h("div", {
+    className: "mono text-xs px-2 py-3",
+    style: {
+      color: C.inkDim
+    }
+  }, logView === "mkt" ? "Nothing on the wire yet. New listings, sales and economy news land here." : "Nothing yet."))), g.ach.length > 0 && /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement(SectionHead, {
     label: `ACHIEVEMENTS · ${g.ach.length}/13`
   }), /*#__PURE__*/React.createElement("div", {
     className: "mt-2 flex flex-col gap-1"
@@ -4616,7 +4683,66 @@ function App() {
       borderRadius: 4,
       color: C.brass
     }
-  }, ACH_DEFS[a])))))), modal && /*#__PURE__*/React.createElement("div", {
+  }, ACH_DEFS[a])))))), gloss && GLOSS[gloss] && h("div", {
+    onClick: () => setGloss(null),
+    className: "flex items-end lg:items-center justify-center p-3",
+    style: {
+      position: "fixed",
+      inset: 0,
+      zIndex: 70,
+      background: "rgba(6,12,9,0.5)"
+    }
+  }, h("div", {
+    role: "dialog",
+    "aria-label": GLOSS[gloss].term,
+    onClick: e => e.stopPropagation(),
+    className: "card-enter",
+    style: {
+      background: C.felt2,
+      border: `1px solid ${C.gold}`,
+      borderRadius: 12,
+      padding: 16,
+      maxWidth: 460,
+      width: "100%",
+      marginBottom: "env(safe-area-inset-bottom)",
+      boxShadow: "0 -6px 30px rgba(0,0,0,0.5)"
+    }
+  }, h("div", {
+    className: "mono",
+    style: {
+      fontSize: 11,
+      color: C.inkDim,
+      letterSpacing: "0.08em"
+    }
+  }, "WHAT'S THAT?"), h("div", {
+    className: "disp font-extrabold text-xl",
+    style: {
+      color: C.gold
+    }
+  }, GLOSS[gloss].term), h("div", {
+    className: "mono text-sm mt-1",
+    style: {
+      color: C.ink,
+      lineHeight: 1.5
+    }
+  }, GLOSS[gloss].def), GLOSS[gloss].game && h("div", {
+    className: "mono text-xs mt-2 pt-2",
+    style: {
+      color: C.sprout,
+      borderTop: `1px dashed ${C.line}`,
+      lineHeight: 1.5
+    }
+  }, h("b", null, "IN THIS GAME · "), GLOSS[gloss].game), h("button", {
+    onClick: () => setGloss(null),
+    className: "mono text-sm px-4 py-2 mt-3",
+    style: {
+      background: C.brass,
+      color: "#1A1408",
+      border: "none",
+      borderRadius: 6,
+      fontWeight: 600
+    }
+  }, "Got it"))), modal && /*#__PURE__*/React.createElement("div", {
     style: {
       position: "fixed",
       inset: 0,
@@ -4627,7 +4753,7 @@ function App() {
     onClick: () => setModal(null)
   }, /*#__PURE__*/React.createElement("div", {
     onClick: e => e.stopPropagation(),
-    className: "modal-card",
+    className: modal.type === "buy" ? "modal-card has-foot" : "modal-card",
     style: {
       background: C.felt2,
       border: `1px solid ${C.brass}`,
@@ -4816,6 +4942,86 @@ function App() {
       height: "calc(64px + env(safe-area-inset-bottom, 0px))"
     }
   }));
+}
+
+/* ============ GLOSSARY: tap a dotted term for a plain-English explanation ============ */
+const GLOSS = {
+  cap: {
+    term: "Cap rate",
+    def: "One year of net operating income divided by the price. It is the return you would earn buying with all cash. A higher cap rate means more income per dollar, and usually more risk.",
+    game: "A listing priced well above the going cap rate for its type is flagged 🔥 hot, and hot listings sell in 1–3 months."
+  },
+  noi: {
+    term: "NOI — net operating income",
+    def: "Rent collected minus the costs you pay as landlord: taxes, insurance and upkeep that the lease does not pass to the tenant. It is counted before the loan payment.",
+    game: "Appraisals follow NOI. Raise the income and the building is worth more."
+  },
+  dscr: {
+    term: "DSCR — debt service coverage ratio",
+    def: "Net operating income divided by the loan payment. At 1.00x the building exactly covers its loan. Below that, you make up the difference from your own cash.",
+    game: "Lenders want 1.10x. Stay under it for 6 straight months and the lender demands a cure."
+  },
+  ltv: {
+    term: "LTV — loan-to-value",
+    def: "The share of the price the bank lends. At 70% LTV on a $1M building the loan is $700K, and you bring $300K plus closing costs.",
+    game: "Most lenders go to 55–75% depending on the lease type. Putting more down earns a lower rate."
+  },
+  coc: {
+    term: "Cash-on-cash return",
+    def: "A year of cash flow after the loan payment, divided by the cash you put in to close. It is the yield on your own money, not on the whole price.",
+    game: "Compare it with what your reserve account pays on idle cash."
+  },
+  amort: {
+    term: "Amortization",
+    def: "The number of years the loan payments are spread over. A longer schedule means a lower payment and more cash flow now, but slower payoff and more interest in total.",
+    game: "You choose it in the offering memo when you buy."
+  },
+  x1031: {
+    term: "1031 exchange",
+    def: "A tax rule that lets you sell a property and roll the proceeds into another one without paying capital-gains tax now. The tax is deferred, not forgiven.",
+    game: "Proceeds wait in escrow. Buy a replacement within 6 months or the deferred tax comes due."
+  }
+};
+const glossPct = x => Math.round(x * 100) + "%";
+LEASE_TYPES.forEach(l => {
+  GLOSS["lease" + l.code] = {
+    term: l.label,
+    def: l.desc,
+    game: `The tenant pays back about ${glossPct(l.taxPass)} of property taxes, ${glossPct(l.insPass)} of insurance and ${glossPct(l.camPass)} of upkeep. Your share of big repairs is about ${glossPct(l.capexExposure)}. Lenders ${l.ltvAdj > 0 ? "lend a little more against it" : l.ltvAdj < 0 ? "lend less against it" : "lend the standard amount against it"}.`
+  };
+});
+CREDIT_TIERS.forEach((t, i) => {
+  GLOSS["tier" + i] = {
+    term: `${t.tier} tenant`,
+    def: `${t.grade}. ${t.desc}`,
+    game: `Renews about ${glossPct(t.renewalProb)} of the time, and has roughly a ${((1 - Math.pow(1 - t.defaultRiskMo, 12)) * 100).toFixed(1)}% chance of folding in a normal year. If they leave, expect ${t.downMonths[0]}–${t.downMonths[1]} months dark.${t.capAdj < 0 ? " Safer tenants cost more: cap rates run lower." : t.capAdj > 0 ? " Riskier tenants pay more: cap rates run higher." : ""}`
+  };
+});
+let openGloss = () => {};
+const glossProps = k => ({
+  role: "button",
+  tabIndex: 0,
+  "aria-label": `What does ${GLOSS[k] ? GLOSS[k].term : k} mean?`,
+  onClick: e => {
+    e.stopPropagation();
+    openGloss(k);
+  },
+  onKeyDown: e => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      e.stopPropagation();
+      openGloss(k);
+    }
+  }
+});
+function Term({
+  k,
+  children
+}) {
+  return h("span", {
+    ...glossProps(k),
+    className: "term"
+  }, children);
 }
 
 /* ============ SUBCOMPONENTS ============ */
@@ -5284,7 +5490,8 @@ function TierBadge({
 }) {
   const t = CREDIT_TIERS[tierIdx];
   return /*#__PURE__*/React.createElement("span", {
-    className: "mono",
+    ...glossProps("tier" + tierIdx),
+    className: "mono term-badge",
     style: {
       fontSize: compact ? 9 : 10,
       color: t.color,
@@ -5301,7 +5508,8 @@ function LeaseBadge({
 }) {
   const l = LEASE_TYPES[leaseTypeIdx];
   return /*#__PURE__*/React.createElement("span", {
-    className: "mono",
+    ...glossProps("lease" + l.code),
+    className: "mono term-badge",
     style: {
       fontSize: compact ? 9 : 10,
       color: C.inkDim,
@@ -5825,7 +6033,11 @@ function DealCard({
       fontSize: 11,
       color: C.inkDim
     }
-  }, (d.cap * 100).toFixed(1), "% cap · ", fmt(d.noiMo), "/mo NOI"), d.valueAdd ? /*#__PURE__*/React.createElement("div", {
+  }, (d.cap * 100).toFixed(1), "% ", h(Term, {
+    k: "cap"
+  }, "cap"), " · ", fmt(d.noiMo), "/mo ", h(Term, {
+    k: "noi"
+  }, "NOI")), d.valueAdd ? /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
       fontSize: 11,
@@ -5843,7 +6055,9 @@ function DealCard({
       fontSize: 11,
       color: C.inkDim
     }
-  }, d.leaseYearsLeft, "yr lease · ", Math.round(d.ltv * 100), "% LTV · Min cash ", fmt(minCashNeeded)), !d.hot && /*#__PURE__*/React.createElement("div", {
+  }, d.leaseYearsLeft, "yr lease · ", Math.round(d.ltv * 100), "% ", h(Term, {
+    k: "ltv"
+  }, "LTV"), " · Min cash ", fmt(minCashNeeded)), !d.hot && /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
       fontSize: 10,
@@ -6234,11 +6448,17 @@ function LoanModal({
     style: {
       color: C.inkDim
     }
-  }, "LTV now"), /*#__PURE__*/React.createElement("br", null), (ltv * 100).toFixed(0), "%"), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+  }, h(Term, {
+    k: "ltv"
+  }, "LTV"), " now"), /*#__PURE__*/React.createElement("br", null), (ltv * 100).toFixed(0), "%"), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     style: {
       color: C.inkDim
     }
-  }, "DSCR (NOI / debt svc)"), /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
+  }, h(Term, {
+    k: "dscr"
+  }, "DSCR"), " (", h(Term, {
+    k: "noi"
+  }, "NOI"), " / debt svc)"), /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("span", {
     style: {
       color: dscrColor
     }
@@ -6246,7 +6466,9 @@ function LoanModal({
     style: {
       color: C.inkDim
     }
-  }, "Amortization"), /*#__PURE__*/React.createElement("br", null), L.amortYears, " yrs"), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+  }, h(Term, {
+    k: "amort"
+  }, "Amortization")), /*#__PURE__*/React.createElement("br", null), L.amortYears, " yrs"), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     style: {
       color: C.inkDim
     }
@@ -7759,6 +7981,91 @@ function OMModal({
   const amortOptions = [...new Set([15, 20, 25, 30].filter(y => y <= d.amortYears).concat([d.amortYears]))].sort((a, b) => a - b);
   const rentPerSqft = (d.grossRentMo * 12 / d.sqft).toFixed(2);
   const downPct = effectiveDown / d.price * 100;
+  /* ---- the answer first: what it takes, what it pays, and whether it pencils.
+     Recomputed live as the down payment and amortization change below. ---- */
+  const cashIn = effectiveDown + closing;
+  const cfDay1 = d.valueAdd ? -(d.landlordOpexMo + pay) : noiMoNow - pay;
+  const coc = cashIn > 0 ? cfDay1 * 12 / cashIn : 0;
+  const vd = !can ? {
+    icon: "✗",
+    color: C.flare,
+    parts: [`You are ${fmt(fromCash - g.cash)} short of closing this.`]
+  } : d.valueAdd ? {
+    icon: "🔨",
+    color: C.gold,
+    parts: [`Vacant at close. You carry ${fmt(-cfDay1)}/mo and fund a ${fmt(d.rehabCost)} rehab before any rent comes in.`]
+  } : cfDay1 < 0 ? {
+    icon: "⚠",
+    color: C.flare,
+    parts: [`Loses ${fmt(-cfDay1)}/mo as structured. Put more down, stretch the amortization, or pass.`]
+  } : !allCash && dscr < 1.10 ? {
+    icon: "⚠",
+    color: C.gold,
+    parts: [`Thin: ${dscr.toFixed(2)}x coverage is under the lender's 1.10x covenant from day one.`]
+  } : {
+    icon: "✓",
+    color: C.sprout,
+    parts: [`Pencils: ${fmt(cfDay1)}/mo on ${fmt(cashIn)} in, a ${(coc * 100).toFixed(1)}% `, h(Term, {
+      k: "coc",
+      key: "coc"
+    }, "cash-on-cash"), " return."]
+  };
+  const vTile = (label, val, color, sub) => h("div", {
+    style: {
+      background: C.felt3,
+      borderRadius: 8,
+      padding: "7px 8px",
+      minWidth: 0
+    }
+  }, h("div", {
+    className: "mono",
+    style: {
+      fontSize: 10,
+      color: C.inkDim,
+      letterSpacing: "0.04em",
+      lineHeight: 1.25
+    }
+  }, label), h("div", {
+    className: "disp font-extrabold text-lg",
+    style: {
+      color,
+      lineHeight: 1.15
+    }
+  }, val), sub && h("div", {
+    className: "mono",
+    style: {
+      fontSize: 10,
+      color: C.inkDim
+    }
+  }, sub));
+  const verdict = h("div", {
+    className: "mt-3",
+    "data-verdict": vd.icon,
+    style: {
+      border: `1px solid ${vd.color}`,
+      borderRadius: 10,
+      padding: 8,
+      background: "#16291F"
+    }
+  }, h("div", {
+    className: "grid grid-cols-3 gap-2"
+  }, vTile("CASH TO CLOSE", fmtFull(fromCash), can ? C.ink : C.flare, `you have ${fmt(g.cash)}`), vTile(d.valueAdd ? "CARRY WHILE VACANT" : "CASH FLOW, DAY 1", `${fmt(cfDay1)}/mo`, cfDay1 >= 0 ? C.sprout : C.flare, d.valueAdd ? "until leased" : "after the loan"), d.valueAdd ? vTile("REHAB BUDGET", fmt(d.rehabCost), C.gold, "after close") : allCash ? vTile(h(Term, {
+    k: "coc"
+  }, "CASH-ON-CASH"), `${(coc * 100).toFixed(1)}%`, C.sprout, "no loan") : vTile(h(Term, {
+    k: "dscr"
+  }, "DSCR"), isFinite(dscr) ? dscr.toFixed(2) + "x" : "—", dscr >= 1.25 ? C.sprout : dscr >= 1.10 ? C.gold : C.flare, "lender wants 1.10x")), h("div", {
+    className: "mono text-xs mt-2",
+    style: {
+      color: vd.color,
+      lineHeight: 1.45
+    }
+  }, vd.icon, " ", ...vd.parts), h("div", {
+    className: "mono mt-1",
+    style: {
+      fontSize: 10,
+      color: C.inkDim
+    }
+  }, "Tap any dotted term for what it means."));
   return /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "flex items-center justify-between"
   }, /*#__PURE__*/React.createElement("div", {
@@ -7785,7 +8092,7 @@ function OMModal({
     style: {
       color: C.inkDim
     }
-  }, d.sub), d.valueAdd ? /*#__PURE__*/React.createElement("div", {
+  }, d.sub), verdict, d.valueAdd ? /*#__PURE__*/React.createElement("div", {
     className: "mt-3",
     style: {
       background: "#3A2E18",
@@ -7947,7 +8254,9 @@ function OMModal({
     style: {
       color: C.inkDim
     }
-  }, "Cap rate (NOI)"), /*#__PURE__*/React.createElement("br", null), (d.cap * 100).toFixed(2), "%"), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+  }, h(Term, {
+    k: "cap"
+  }, "Cap rate")), /*#__PURE__*/React.createElement("br", null), (d.cap * 100).toFixed(2), "%"), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     style: {
       color: C.inkDim
     }
@@ -7955,7 +8264,9 @@ function OMModal({
     style: {
       color: C.inkDim
     }
-  }, "NOI / mo"), /*#__PURE__*/React.createElement("br", null), fmtFull(d.noiMo)), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
+  }, h(Term, {
+    k: "noi"
+  }, "NOI"), " / mo"), /*#__PURE__*/React.createElement("br", null), fmtFull(d.noiMo)), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("span", {
     style: {
       color: C.inkDim
     }
@@ -7973,7 +8284,9 @@ function OMModal({
     style: {
       color: C.inkDim
     }
-  }, "1031 ESCROW TO APPLY"), /*#__PURE__*/React.createElement("div", {
+  }, h(Term, {
+    k: "x1031"
+  }, "1031 ESCROW"), " TO APPLY"), /*#__PURE__*/React.createElement("div", {
     className: "mono text-xs",
     style: {
       color: C.brass
@@ -8091,7 +8404,9 @@ function OMModal({
     style: {
       color: C.ink
     }
-  }, "Amortization"), /*#__PURE__*/React.createElement("div", {
+  }, h(Term, {
+    k: "amort"
+  }, "Amortization")), /*#__PURE__*/React.createElement("div", {
     className: "flex gap-2 mt-1"
   }, amortOptions.map(y => /*#__PURE__*/React.createElement("button", {
     key: y,
@@ -8153,7 +8468,9 @@ function OMModal({
     }
   }, /*#__PURE__*/React.createElement("span", null, "Day-1 cash flow"), /*#__PURE__*/React.createElement("span", null, fmt(noiMoNow - pay), "/mo")), !allCash && !d.valueAdd && /*#__PURE__*/React.createElement("div", {
     className: "flex justify-between"
-  }, /*#__PURE__*/React.createElement("span", null, "DSCR as structured"), /*#__PURE__*/React.createElement("span", {
+  }, /*#__PURE__*/React.createElement("span", null, h(Term, {
+    k: "dscr"
+  }, "DSCR"), " as structured"), /*#__PURE__*/React.createElement("span", {
     style: {
       color: dscr >= 1.25 ? C.sprout : dscr >= 1.10 ? C.gold : C.flare
     }
@@ -8188,7 +8505,7 @@ function OMModal({
       color: C.flare
     }
   }, "🔍 ", fmt(d.ddCostPending), " DD repair cost will be added to closing."), /*#__PURE__*/React.createElement("div", {
-    className: "flex gap-2 mt-4 flex-wrap"
+    className: "mt-3"
   }, !d.ddPending && /*#__PURE__*/React.createElement("button", {
     onClick: () => orderDD(d.id),
     disabled: d.price * 0.01 > g.cash && Math.max(5000, Math.min(50000, d.price * 0.01)) > g.cash,
@@ -8199,10 +8516,29 @@ function OMModal({
       border: `1px solid ${C.gold}`,
       borderRadius: 6
     }
-  }, "🔍 Order Due Diligence (~", fmt(Math.max(5000, Math.min(50000, Math.round(d.price * 0.01)))), ")"), /*#__PURE__*/React.createElement("button", {
+  }, "🔍 Order Due Diligence (~", fmt(Math.max(5000, Math.min(50000, Math.round(d.price * 0.01)))), ")")), h("div", {
+    className: "memo-foot"
+  }, h("div", {
+    className: "mono",
+    style: {
+      fontSize: 11,
+      color: C.inkDim,
+      marginBottom: 8
+    }
+  }, h("span", {
+    style: {
+      color: can ? C.ink : C.flare
+    }
+  }, fmtFull(fromCash), " to close"), " · ", h("span", {
+    style: {
+      color: cfDay1 >= 0 ? C.sprout : C.flare
+    }
+  }, fmt(cfDay1), "/mo day one"), !can && ` · you have ${fmt(g.cash)}`), h("div", {
+    className: "flex gap-2"
+  }, /*#__PURE__*/React.createElement("button", {
     onClick: () => buyDeal(d.id, escrowUsed, chosenFrac, amortUI),
     disabled: !can || d.ddPending && !d.ddClean,
-    className: "disp font-extrabold px-4 py-2",
+    className: "disp font-extrabold px-4 py-2.5 flex-1",
     style: {
       background: can && !(d.ddPending && !d.ddClean) ? C.brass : C.felt3,
       color: can && !(d.ddPending && !d.ddClean) ? "#1A1408" : C.inkDim,
@@ -8218,7 +8554,7 @@ function OMModal({
       border: `1px solid ${C.line}`,
       borderRadius: 6
     }
-  }, "Cancel")));
+  }, "Cancel"))));
 }
 
 /* ============ ERROR BOUNDARY ============

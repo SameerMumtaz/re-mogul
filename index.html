@@ -315,6 +315,14 @@ const fileRun = rec => {
   } catch (e) {}
   return kept;
 };
+/* Running tally for the year in progress; turned into the year-in-review card at each anniversary. */
+const newYr = (s, nw) => ({
+  m0: s.month,
+  nw0: Math.round(nw != null ? nw : netWorthOf(s)),
+  cf: 0,
+  bought0: (s.stats || {}).bought || 0,
+  sold0: (s.stats || {}).sold || 0
+});
 /* The ledger keeps your own events and market chatter on separate budgets, so a busy
    listing market can never push a renewal or a repair out of the book. */
 const logKeeper = () => {
@@ -332,7 +340,18 @@ const START_AGE = 25;
 // ~0.2%/yr at 45, ~1.4%/yr at 65, ~8%/yr at 85, ~21%/yr at 95.
 const annualMortality = age => Math.min(0.6, 0.0002 + 0.00003 * Math.exp(0.093 * age));
 const SAVE_KEY = "re-mogul-save-v1";
+const seedTrack = s => {
+  if (!s.yr) s.yr = newYr(s);
+  if (!s.nwHist) s.nwHist = {
+    start: s.month,
+    v: [Math.round(netWorthOf(s))]
+  };
+  return s;
+};
 function defaultGameState() {
+  return seedTrack(baseGameState());
+}
+function baseGameState() {
   return {
     month: 0,
     cash: START_CASH,
@@ -505,6 +524,7 @@ function loadSave() {
         parsed.peakMonth = parsed.month;
       }
       reseedIds(parsed);
+      seedTrack(parsed);
       return parsed;
     }
   } catch (e) {/* corrupt save, ignore */}
@@ -2057,6 +2077,35 @@ function App() {
      At lg+ the tab bar is hidden and every section shows side by side, as before. ---- */
   const [tab, setTab] = useState("portfolio");
   const [logView, setLogView] = useState("own"); // ledger filter: own | mkt | all
+  const [soundOn, setSoundOn] = useState(sfx.isOn);
+  useEffect(() => {
+    const wake = () => sfx.unlock();
+    ["click", "touchend", "keydown"].forEach(ev => window.addEventListener(ev, wake, true));
+    return () => ["click", "touchend", "keydown"].forEach(ev => window.removeEventListener(ev, wake, true));
+  }, []);
+  /* ---- one sound per state change, most important first ---- */
+  const sfxPrev = useRef(null);
+  useEffect(() => {
+    const cur = {
+      props: g.properties.length,
+      sold: (g.stats || {}).sold || 0,
+      rungs: (g.milestones || []).length,
+      dead: !!g.dead,
+      log: g.log[0] ? `${g.log[0].m}|${g.log[0].t}` : "",
+      q: g.queue[0] ? g.queue[0].title : ""
+    };
+    const was = sfxPrev.current;
+    sfxPrev.current = cur;
+    if (!was) return;
+    const card = g.queue[0] && cur.q !== was.q ? g.queue[0] : null;
+    let snd = null;
+    if (cur.dead && !was.dead) snd = "toll";else if (cur.rungs > was.rungs) snd = "rung";else if (cur.props > was.props || cur.sold > was.sold) snd = "cash";else {
+      const i = g.log.findIndex(l => `${l.m}|${l.t}` === was.log);
+      const fresh = (i < 0 ? g.log.slice(0, 12) : g.log.slice(0, i)).filter(l => l.c !== "mkt");
+      if (card && card.kind === "review") snd = "page";else if (fresh.some(l => l.k === "bad")) snd = "thud";else if (card) snd = "ping";else if (fresh.some(l => l.k === "good" || l.k === "ach")) snd = "chime";
+    }
+    if (snd) sfx.play(snd);
+  }, [g]);
   const [gloss, setGloss] = useState(null); // glossary term being explained
   openGloss = setGloss;
   useEffect(() => {
@@ -2222,6 +2271,14 @@ function App() {
     setG(prev => {
       const s = JSON.parse(JSON.stringify(prev));
       const logs = [];
+      if (!s.yr) s.yr = newYr(s);
+      if (!s.nwHist) s.nwHist = {
+        start: s.month,
+        v: [Math.round(netWorthOf(s))]
+      };
+      const bump = (k, n = 1) => {
+        s.yr[k] = (s.yr[k] || 0) + n;
+      };
       // c: "mkt" = listings coming and going, "macro" = economy news; untagged = your own events
       const addLog = (t, k = "info", c) => logs.push(c ? {
         m: s.month,
@@ -2411,7 +2468,7 @@ function App() {
               kb.rent = 4900;
               s.cash -= 25000;
               addLog("New tenant signed for the 544sf suite at $4,900/mo. TI/leasing cost: $25K.", "good");
-              unlock("vacancy");
+              bump("leased"), unlock("vacancy");
             }
             if (m === 90 && kb.status === "occupied" && !kb.secured) {
               s.queue.push({
@@ -2431,16 +2488,16 @@ function App() {
             if (m === 131 && kb.status === "occupied") {
               if (kb.secured) {
                 kb.rent = 4800;
-                addLog("Golden Skewer Grill renewed on the locked extension — $4,800/mo for 10 more years.", "good");
-              } else if (Math.random() < 0.55) addLog("Golden Skewer Grill renewed flat at expiry. Dodged one.", "good");else {
+                bump("renew"), addLog("Golden Skewer Grill renewed on the locked extension — $4,800/mo for 10 more years.", "good");
+              } else if (Math.random() < 0.55) bump("renew"), addLog("Golden Skewer Grill renewed flat at expiry. Dodged one.", "good");else {
                 kb.status = "dark";
                 kb.darkUntil = m + randInt(6, 18);
                 alert("🏚️ Golden Skewer Grill went dark", `The 544sf suite did not renew at expiry (Jul 2037). Rent stops immediately; you're still carrying utilities/CAM until re-leased around ${dateLabel(m + randInt(6, 18))}.`);
-                addLog("Golden Skewer Grill went dark at lease expiry. Suite vacant.", "bad");
+                bump("lost"), addLog("Golden Skewer Grill went dark at lease expiry. Suite vacant.", "bad");
               }
             }
             if (m === 216) {
-              if (Math.random() < 0.85) addLog("Lone Star Fuel & Go franchisee renewed at expiry (+10% rent).", "good");else addLog("Lone Star Fuel & Go franchisee did not renew?! (Simplified: corporate re-let, rent continues.)", "warn");
+              if (Math.random() < 0.85) bump("renew"), addLog("Lone Star Fuel & Go franchisee renewed at expiry (+10% rent).", "good");else addLog("Lone Star Fuel & Go franchisee did not renew?! (Simplified: corporate re-let, rent continues.)", "warn");
             }
             if (p.loan.resets.includes(m) && p.loan.balance > 0) {
               const newRate = Math.max(p.loan.floor, s.treasury + 0.0287);
@@ -2482,7 +2539,7 @@ function App() {
                   p.secured = false;
                   rollBase();
                   p.leaseMonthsLeft = randInt(lyR[0], lyR[1]) * 12;
-                  addLog(`${p.tenantName} renewed on the locked extension at ${p.name} — ${Math.round(p.leaseMonthsLeft / 12)} more years at ${escalLabel(p.escal)}.`, "good");
+                  bump("renew"), addLog(`${p.tenantName} renewed on the locked extension at ${p.name} — ${Math.round(p.leaseMonthsLeft / 12)} more years at ${escalLabel(p.escal)}.`, "good");
                 } else if (p.leaseOptions && p.leaseOptions.count > 0) {
                   /* ---- OPTION ECONOMICS: the tenant decides, not a dice roll. They exercise
                      when the option rent is at-or-below a market-rent estimate (plus a small
@@ -2503,7 +2560,7 @@ function App() {
                     }; // option-term rent is fixed at the bumped rate, no further step-ups until next expiry
                     p.leaseMonthsLeft = p.leaseOptions.optionYears * 12;
                     p.expiryAlerted = false;
-                    addLog(`${p.tenantName} exercised their renewal option at ${p.name} — ${p.leaseOptions.optionYears}yr at ${fmt(p.grossRentBase)}/mo (${p.leaseOptions.count} option${p.leaseOptions.count === 1 ? "" : "s"} left).`, "good");
+                    bump("renew"), addLog(`${p.tenantName} exercised their renewal option at ${p.name} — ${p.leaseOptions.optionYears}yr at ${fmt(p.grossRentBase)}/mo (${p.leaseOptions.count} option${p.leaseOptions.count === 1 ? "" : "s"} left).`, "good");
                   } else {
                     vacated = true;
                   }
@@ -2511,14 +2568,14 @@ function App() {
                   rollBase();
                   p.leaseMonthsLeft = randInt(lyR[0], lyR[1]) * 12;
                   p.leaseOptions = genLeaseOptions(p.tierIdx, lyR[1]); // fresh option package on a brand-new negotiated term
-                  addLog(`${p.tenantName} renewed at ${p.name} — ${Math.round(p.leaseMonthsLeft / 12)} more years, ${escalLabel(p.escal)}.`, "good");
+                  bump("renew"), addLog(`${p.tenantName} renewed at ${p.name} — ${Math.round(p.leaseMonthsLeft / 12)} more years, ${escalLabel(p.escal)}.`, "good");
                 }
               } else if (Math.random() < tier.defaultRiskMo * reg.riskMult * tenantStress(p, m)) vacated = true;
               if (vacated) {
                 p.status = "dark";
                 p.darkUntil = m + Math.max(2, Math.round(randInt(tier.downMonths[0], tier.downMonths[1]) * reg.downMult * (1 - sectorDemand(s, p.bizKind) * 0.25) * (mg ? 1.25 - mg.skill * 0.5 : 1)));
                 alert(`🏚️ Tenant vacated — ${p.name}`, `${p.tenantName} (${tier.tier}) is out. NOI stops now; carrying costs continue until re-leased around ${dateLabel(p.darkUntil)}. Tenant credit strength predicted this risk.`);
-                addLog(`${p.tenantName} vacated ${p.name} — suite dark.`, "bad");
+                bump("lost"), addLog(`${p.tenantName} vacated ${p.name} — suite dark.`, "bad");
               }
             }
 
@@ -2562,7 +2619,7 @@ function App() {
                 p.flowAdj = (p.flowAdj || 0) - tiCost;
                 if (tiCost >= LARGE_EXPENSE) alert(`🔨 Re-leased — ${p.name}`, `${p.tenantName} (${newTier.tier}) signed. Tenant-improvement / leasing cost: ${fmtFull(tiCost)}, deducted now. ${p.freeRentMonthsLeft}mo free rent as a leasing concession.`);else addLog(`${p.tenantName} (${newTier.tier}) signed at ${p.name}. TI cost ${fmt(tiCost)}, ${p.freeRentMonthsLeft}mo free rent.`, "good");
               }
-              unlock("vacancy");
+              bump("leased"), unlock("vacancy");
             }
           }
 
@@ -2589,7 +2646,7 @@ function App() {
                 const hit = Math.round(p.value * randRange(0.002, 0.006));
                 s.cash -= hit;
                 p.value *= 0.997;
-                addLog(`🧑‍💼 ${mg.name} missed deferred maintenance at ${p.name}: −${fmt(hit)} emergency repair.`, "bad");
+                bump("repairs"), bump("repairCost", hit), addLog(`🧑‍💼 ${mg.name} missed deferred maintenance at ${p.name}: −${fmt(hit)} emergency repair.`, "bad");
               } else {
                 addLog(`🧑‍💼 ${mg.name} filed a clean quarterly report on ${p.name}. Nothing burning.`, "info");
               }
@@ -2629,6 +2686,7 @@ function App() {
           /* ---- performance ledger: this month's net cash flow, incl. one-off capital via flowAdj ---- */
           if (!p.flows) p.flows = [];
           p.flows.push(Math.round(income - opex - ds + (p.flowAdj || 0)));
+          s.yr.cf += income - opex - ds;
           p.flowAdj = 0;
 
           /* ---- DSCR covenant: six straight months below 1.10x triggers a lender cure demand ---- */
@@ -2690,9 +2748,9 @@ function App() {
               p.flowAdj = (p.flowAdj || 0) - landlordAmt;
               if (landlordAmt >= LARGE_EXPENSE) {
                 alert(`🚨 Major expense — ${p.name}`, `${txt}: ${fmtFull(landlordAmt)} deducted from cash just now. (Lease structure absorbed the rest.) Check your reserves.`);
-                addLog(`${txt} at ${p.name}: −${fmt(landlordAmt)}.`, "bad");
+                bump("repairs"), bump("repairCost", landlordAmt), addLog(`${txt} at ${p.name}: −${fmt(landlordAmt)}.`, "bad");
               } else {
-                addLog(`${txt} at ${p.name}: −${fmt(landlordAmt)}${exposure < 1 ? " (lease passed most of it through)" : ""}.`, "bad");
+                bump("repairs"), bump("repairCost", landlordAmt), addLog(`${txt} at ${p.name}: −${fmt(landlordAmt)}${exposure < 1 ? " (lease passed most of it through)" : ""}.`, "bad");
               }
             }
           } else if (roll < 0.11) {
@@ -2723,6 +2781,7 @@ function App() {
           if (m % 12 === 0) {
             if ((s.ordinaryTaxYTD || 0) > 100) addLog(`🧾 Year-end: ${fmt(s.ordinaryTaxYTD)} in ordinary income tax paid on rental cash flow (37% + 3.8% NIIT, no TX state tax).${s.nolCarryforward > 1000 ? ` ${fmt(s.nolCarryforward)} of losses carrying forward.` : ""}`, "info");
             const yearLabel = new Date(2026, 7 + m - 12, 1).getFullYear();
+            s.yr.tax = s.ordinaryTaxYTD || 0;
             (s.taxHistory = s.taxHistory || []).push({ year: yearLabel, amount: s.ordinaryTaxYTD || 0 });
             s.ordinaryTaxYTD = 0;
           }
@@ -2992,6 +3051,7 @@ function App() {
           }
         });
         const nw = s.cash + s.reserve + (s.escrow ? s.escrow.amount : 0) + s.properties.reduce((a, p) => a + p.value - p.loan.balance, 0) - (s.creditLine && s.creditLine.drawn || 0);
+        s.nwHist.v[m - s.nwHist.start] = Math.round(nw);
         if (nw > (s.peakNW || 0)) {
           s.peakNW = nw;
           s.peakMonth = m;
@@ -3024,6 +3084,38 @@ function App() {
           s.billionHit = true;
           unlock("billionaire");
           addLog("💎 $1,000,000,000 NET WORTH. Billion-dollar empire. (Keep playing!)", "ach");
+        }
+
+        /* ---- the year closes: a recap card, so twelve months of numbers changing reads as a
+           year that happened. It stops the clock like any other card, which also keeps +12
+           landing on year-ends from then on. ---- */
+        if (m % 12 === 0) {
+          const y = s.yr;
+          const hv = s.nwHist.v;
+          s.queue.push({
+            kind: "review",
+            tone: "good",
+            title: `📅 YEAR ${m / 12} IN REVIEW`,
+            review: {
+              n: m / 12,
+              m0: y.m0,
+              m1: m,
+              nw0: y.nw0,
+              nw1: Math.round(nw),
+              cf: Math.round(y.cf || 0),
+              renew: y.renew || 0,
+              repairs: y.repairs || 0,
+              repairCost: Math.round(y.repairCost || 0),
+              lost: y.lost || 0,
+              leased: y.leased || 0,
+              bought: ((s.stats || {}).bought || 0) - y.bought0,
+              sold: ((s.stats || {}).sold || 0) - y.sold0,
+              tax: Math.round(y.tax || 0),
+              props: s.properties.length,
+              spark: hv.slice(Math.max(0, hv.length - 13))
+            }
+          });
+          s.yr = newYr(s, nw);
         }
       }
       s.log = [...logs.reverse(), ...s.log].filter(logKeeper());
@@ -3085,6 +3177,7 @@ function App() {
           const m = s.month;
           const fold = () => {
             goDark(s, p, m);
+            if (s.yr) s.yr.lost = (s.yr.lost || 0) + 1;
             followUps.push({
               kind: "alert",
               title: `🏚️ Tenant folded — ${p.name}`,
@@ -3987,7 +4080,7 @@ function App() {
     style: {
       background: C.felt,
       color: C.ink,
-      fontFamily: "'Archivo', system-ui, sans-serif",
+      fontFamily: "'IBM Plex Mono', ui-monospace, Menlo, monospace",
       position: "relative"
     }
   }, /*#__PURE__*/React.createElement("style", null, `
@@ -4026,22 +4119,20 @@ function App() {
         .disp { overflow-wrap: break-word; }
         .hdr-scroll { scrollbar-width: none; -webkit-overflow-scrolling: touch; }
         .hdr-scroll::-webkit-scrollbar { display: none; }
+        /* toasts: above the tab bar on phones (never over the net worth), top-right on desktop */
+        .toast-stack { position: fixed; z-index: 80; display: flex; flex-direction: column; gap: 8px; pointer-events: none; left: 12px; right: 12px; bottom: calc(env(safe-area-inset-bottom, 0px) + 78px); align-items: center; }
+        @media (min-width: 1024px) { .toast-stack { left: auto; bottom: auto; top: calc(env(safe-area-inset-top, 0px) + 12px); right: calc(env(safe-area-inset-right, 0px) + 12px); align-items: flex-end; } }
+        .sky-b { cursor: pointer; }
+        .sky-b:hover .sky-body, .sky-b:focus-visible .sky-body { filter: brightness(1.25); }
         .term { border-bottom: 1px dotted currentColor; cursor: help; }
         .term-badge { cursor: help; border-style: dashed !important; }
         .term:focus-visible, .term-badge:focus-visible { outline: 2px solid ${C.brass}; outline-offset: 2px; }
         .modal-card.has-foot { padding-bottom: 0 !important; }
         .memo-foot { position: sticky; bottom: 0; margin: 14px -20px 0; padding: 10px 20px 14px; background: ${C.felt2}; border-top: 1px solid ${C.line}; border-radius: 0 0 12px 12px; box-shadow: 0 -10px 18px rgba(10,20,15,0.65); z-index: 2; }
       `), /*#__PURE__*/React.createElement("div", {
-    style: {
-      position: "fixed",
-      top: "calc(env(safe-area-inset-top, 0px) + 12px)",
-      right: "calc(env(safe-area-inset-right, 0px) + 12px)",
-      zIndex: 80,
-      display: "flex",
-      flexDirection: "column",
-      gap: 8
-    }
-  }, toasts.map(t => /*#__PURE__*/React.createElement("div", {
+    className: "toast-stack",
+    "aria-live": "polite"
+  }, !(showCelebration || showBillionCelebration || g.dead) && toasts.map(t => /*#__PURE__*/React.createElement("div", {
     key: t.id,
     className: "mono",
     style: {
@@ -4217,14 +4308,31 @@ function App() {
       color: (REGIMES[g.regime] || REGIMES.expansion).color
     }
   }, (REGIMES[g.regime] || REGIMES.expansion).emoji, " ", (REGIMES[g.regime] || REGIMES.expansion).label.toUpperCase())))), /*#__PURE__*/React.createElement("div", {
-    className: "text-right shrink-0"
+    className: "text-right shrink-0",
+    role: "button",
+    tabIndex: 0,
+    "aria-label": "Net worth. Open the chart.",
+    onClick: () => setModal({
+      type: "nw"
+    }),
+    onKeyDown: e => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        setModal({
+          type: "nw"
+        });
+      }
+    },
+    style: {
+      cursor: "pointer"
+    }
   }, /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
       color: C.inkDim,
-      fontSize: 10
+      fontSize: 11
     }
-  }, "NET WORTH"), /*#__PURE__*/React.createElement("div", {
+  }, "📈 NET WORTH ▸"), /*#__PURE__*/React.createElement("div", {
     className: `disp text-xl md:text-3xl font-extrabold ${g.billionHit ? "goal-glow" : ""}`,
     style: {
       color: g.billionHit ? C.gold : g.goalHit ? C.brass : C.ink,
@@ -4253,7 +4361,10 @@ function App() {
     const locked = g.queue.length > 0 || !!g.dead;
     return /*#__PURE__*/React.createElement("button", {
       key: n,
-      onClick: () => runMonths(n),
+      onClick: () => {
+        sfx.play("tick");
+        runMonths(n);
+      },
       disabled: locked,
       className: "disp font-extrabold px-2 sm:px-3 py-1.5 text-sm md:text-base flex-1 min-w-0 sm:flex-none whitespace-nowrap",
       style: {
@@ -4423,7 +4534,21 @@ function App() {
       border: `1px solid ${C.brassDim}`,
       borderRadius: 6
     }
-  }, "🏆 BEST RUNS"), /*#__PURE__*/React.createElement("button", {
+  }, "🏆 BEST RUNS"), h("button", {
+    onClick: () => {
+      sfx.set(!soundOn);
+      setSoundOn(!soundOn);
+    },
+    "aria-pressed": soundOn,
+    "aria-label": soundOn ? "Sound and vibration on. Tap to mute." : "Sound and vibration off. Tap to turn on.",
+    className: "mono text-xs px-2.5 py-1.5 shrink-0 whitespace-nowrap",
+    style: {
+      background: C.felt3,
+      color: soundOn ? C.ink : C.inkDim,
+      border: `1px solid ${C.line}`,
+      borderRadius: 6
+    }
+  }, soundOn ? "🔊 SOUND ON" : "🔇 SOUND OFF"), /*#__PURE__*/React.createElement("button", {
     onClick: newGame,
     className: "mono text-xs px-2.5 py-1.5 shrink-0 whitespace-nowrap",
     style: {
@@ -4459,7 +4584,9 @@ function App() {
       borderRadius: 4,
       color: C.inkDim
     }
-  }, "+", g.queue.length - 1, " more waiting")), /*#__PURE__*/React.createElement("div", {
+  }, "+", g.queue.length - 1, " more waiting")), top.kind === "review" ? h(YearReview, {
+    r: top.review
+  }) : /*#__PURE__*/React.createElement("div", {
     className: "text-sm mt-1",
     style: {
       color: C.ink
@@ -4485,7 +4612,7 @@ function App() {
       border: `1px solid ${top.tone ? C.gold : C.flare}`,
       borderRadius: 6
     }
-  }, top.tone === "good" ? "Onward ▸" : "Acknowledge ▸")))), /*#__PURE__*/React.createElement("div", {
+  }, top.kind === "review" ? `On to year ${top.review.n + 1} ▸` : top.tone === "good" ? "Onward ▸" : "Acknowledge ▸")))), /*#__PURE__*/React.createElement("div", {
     className: "max-w-5xl mx-auto px-4 py-5 grid grid-cols-1 lg:grid-cols-3 gap-5"
   }, /*#__PURE__*/React.createElement("div", {
     className: `lg:col-span-2 flex-col gap-5 ${tab === "ledger" ? "hidden lg:flex" : "flex"}`
@@ -4502,7 +4629,7 @@ function App() {
   }, h("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.gold,
       letterSpacing: "0.12em"
     }
@@ -4537,6 +4664,29 @@ function App() {
         borderRadius: 6
       }
     }, allPropsOpen ? "▾ COLLAPSE ALL" : "▸ EXPAND ALL")
+  }), h(Skyline, {
+    g,
+    onPick: p => {
+      setOpenProps(o => ({
+        ...o,
+        [p.id]: true
+      }));
+      setTimeout(() => {
+        const el = document.getElementById("prop-" + p.id);
+        if (el) el.scrollIntoView({
+          behavior: "smooth",
+          block: "center"
+        });
+      }, 60);
+    },
+    onLot: () => {
+      switchTab("market");
+      const el = document.getElementById("sec-market");
+      if (el && window.innerWidth >= 1024) el.scrollIntoView({
+        behavior: "smooth",
+        block: "start"
+      });
+    }
   }), /*#__PURE__*/React.createElement("div", {
     className: "flex flex-col gap-3 mt-2"
   }, [...g.properties].sort((a, b) => b.value - b.loan.balance - (a.value - a.loan.balance)).map((p, i) => /*#__PURE__*/React.createElement("div", {
@@ -4579,6 +4729,7 @@ function App() {
       propId: p.id
     })
   }))))), /*#__PURE__*/React.createElement("div", {
+    id: "sec-market",
     className: tab === "market" ? "" : "hidden lg:block"
   }, /*#__PURE__*/React.createElement(SectionHead, {
     label: `ON THE MARKET · DEBT AT ${(marketRate * 100).toFixed(2)}% (BASE)`
@@ -4823,6 +4974,11 @@ function App() {
   }), modal.type === "treasury" && /*#__PURE__*/React.createElement(TreasuryModal, {
     g: g,
     close: () => setModal(null)
+  }), modal.type === "nw" && h(NetWorthModal, {
+    g,
+    netWorth,
+    nextRung,
+    close: () => setModal(null)
   }), modal.type === "runs" && h("div", null, h("div", {
     className: "disp font-extrabold text-2xl",
     style: {
@@ -4915,7 +5071,7 @@ function App() {
         borderRadius: 8,
         background: t.badge.color,
         color: "#1A1408",
-        fontSize: 10,
+        fontSize: 11,
         fontWeight: 700,
         lineHeight: "16px",
         textAlign: "center",
@@ -4943,6 +5099,126 @@ function App() {
     }
   }));
 }
+
+/* ============ SOUND & HAPTICS ============
+   Synthesised with WebAudio, so there are no files to download or cache. One switch
+   covers both, remembered per device (not per save). */
+const SFX_KEY = "re-mogul-sound";
+const sfx = (() => {
+  let ctx = null,
+    on = true;
+  try {
+    on = localStorage.getItem(SFX_KEY) !== "off";
+  } catch (e) {}
+  const ac = () => {
+    const A = window.AudioContext || window.webkitAudioContext;
+    if (!A) return null;
+    if (!ctx) ctx = new A();
+    if (ctx.state === "suspended") {
+      const r = ctx.resume();
+      if (r && r.catch) r.catch(() => {});
+    }
+    return ctx;
+  };
+  // one enveloped note; f2 glides the pitch
+  const note = (c, t, f, dur, type, vol, f2) => {
+    const o = c.createOscillator(),
+      g = c.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f, t);
+    if (f2) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g);
+    g.connect(c.destination);
+    o.start(t);
+    o.stop(t + dur + 0.03);
+  };
+  const SOUNDS = {
+    tick: (c, t) => note(c, t, 520, 0.05, "square", 0.035),
+    cash: (c, t) => {
+      // cha-ching: a short coin, then a ringing one
+      note(c, t, 1318.5, 0.09, "square", 0.06);
+      note(c, t + 0.085, 1760, 0.34, "square", 0.06);
+      note(c, t + 0.085, 2637, 0.3, "sine", 0.045);
+    },
+    thud: (c, t) => {
+      note(c, t, 150, 0.28, "sine", 0.3, 42);
+      note(c, t, 92, 0.13, "triangle", 0.16, 50);
+    },
+    rung: (c, t) => [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => note(c, t + i * 0.09, f, i === 3 ? 0.45 : 0.14, "square", 0.055)),
+    chime: (c, t) => {
+      note(c, t, 880, 0.16, "triangle", 0.06);
+      note(c, t + 0.07, 1174.7, 0.22, "triangle", 0.05);
+    },
+    ping: (c, t) => {
+      note(c, t, 660, 0.1, "triangle", 0.07);
+      note(c, t + 0.12, 660, 0.14, "triangle", 0.07);
+    },
+    page: (c, t) => [392, 523.25, 659.25].forEach((f, i) => note(c, t + i * 0.1, f, 0.22, "triangle", 0.065)),
+    toll: (c, t) => {
+      note(c, t, 196, 1.4, "sine", 0.24, 98);
+      note(c, t, 98, 1.6, "triangle", 0.14);
+    }
+  };
+  const BUZZ = {
+    tick: 6,
+    chime: 10,
+    page: 14,
+    ping: [12, 60, 12],
+    cash: [16, 50, 26],
+    thud: 70,
+    rung: [18, 40, 18, 40, 40],
+    toll: [140, 90, 220]
+  };
+  /* iPhones have no vibrate API. Safari does tick the Taptic Engine when a native switch
+     control is toggled, so flip a hidden one. Unofficial and best-effort: it is simply a
+     no-op wherever it is not supported. */
+  const IOS = /iP(hone|ad|od)/.test(navigator.userAgent) || navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1;
+  const iosTap = () => {
+    try {
+      const l = document.createElement("label");
+      l.setAttribute("aria-hidden", "true");
+      l.style.display = "none";
+      const i = document.createElement("input");
+      i.type = "checkbox";
+      i.setAttribute("switch", "");
+      l.appendChild(i);
+      document.head.appendChild(l);
+      l.click();
+      document.head.removeChild(l);
+    } catch (e) {}
+  };
+  const play = name => {
+    if (!on) return;
+    try {
+      const c = ac();
+      if (c && SOUNDS[name]) SOUNDS[name](c, c.currentTime + 0.01);
+    } catch (e) {}
+    try {
+      if (navigator.vibrate) navigator.vibrate(BUZZ[name] || 8);else if (IOS) iosTap();
+    } catch (e) {}
+  };
+  return {
+    isOn: () => on,
+    set: v => {
+      on = !!v;
+      try {
+        localStorage.setItem(SFX_KEY, on ? "on" : "off");
+      } catch (e) {}
+      if (on) play("chime");
+    },
+    play,
+    // browsers only start audio from a tap or key press; call this from one
+    unlock: () => {
+      if (!on) return;
+      try {
+        ac();
+      } catch (e) {}
+    }
+  };
+})();
 
 /* ============ GLOSSARY: tap a dotted term for a plain-English explanation ============ */
 const GLOSS = {
@@ -5022,6 +5298,637 @@ function Term({
     ...glossProps(k),
     className: "term"
   }, children);
+}
+
+/* ============ YEAR IN REVIEW ============ */
+const signed = v => (v >= 0 ? "+" : "−") + fmt(Math.abs(v));
+function Spark({
+  vals,
+  w = 104,
+  h: ht = 34
+}) {
+  const v = [];
+  let last = null;
+  (vals || []).forEach(x => {
+    if (x != null) last = x;
+    if (last != null) v.push(last);
+  });
+  if (v.length < 2) return null;
+  const lo = Math.min(...v),
+    hi = Math.max(...v),
+    span = hi - lo || 1;
+  const x = i => 4 + i / (v.length - 1) * (w - 8),
+    y = val => ht - 5 - (val - lo) / span * (ht - 10);
+  return h("svg", {
+    width: w,
+    height: ht,
+    viewBox: `0 0 ${w} ${ht}`,
+    "aria-hidden": "true",
+    style: {
+      display: "block",
+      flexShrink: 0
+    }
+  }, h("path", {
+    d: v.map((val, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(val).toFixed(1)}`).join(" "),
+    fill: "none",
+    stroke: NW_LINE,
+    strokeWidth: 2,
+    strokeLinejoin: "round",
+    strokeLinecap: "round"
+  }), h("circle", {
+    cx: x(v.length - 1),
+    cy: y(v[v.length - 1]),
+    r: 4,
+    fill: NW_LINE,
+    stroke: C.felt2,
+    strokeWidth: 2
+  }));
+}
+function YearReview({
+  r
+}) {
+  const d = r.nw1 - r.nw0;
+  const pct = r.nw0 > 0 ? d / r.nw0 * 100 : 0;
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const chips = [["💵", `${signed(r.cf)} rent after costs and debt`, r.cf >= 0 ? C.sprout : C.flare], r.renew > 0 && ["✍️", plural(r.renew, "renewal", "renewals"), C.ink], r.leased > 0 && ["🤝", plural(r.leased, "new lease", "new leases"), C.ink], r.lost > 0 && ["🏚️", plural(r.lost, "tenant lost", "tenants lost"), C.flare], r.repairs > 0 && ["🔧", `${plural(r.repairs, "repair", "repairs")} · −${fmt(r.repairCost)}`, C.ink], r.bought > 0 && ["🏢", `${r.bought} bought`, C.ink], r.sold > 0 && ["🏷️", `${r.sold} sold`, C.ink], r.tax > 0 && ["🧾", `${fmt(r.tax)} income tax`, C.ink]].filter(Boolean);
+  const quiet = r.renew + r.leased + r.lost + r.repairs + r.bought + r.sold === 0;
+  return h("div", {
+    className: "mt-2",
+    "data-review": r.n
+  }, h("div", {
+    className: "flex items-center justify-between gap-3"
+  }, h("div", {
+    style: {
+      minWidth: 0
+    }
+  }, h("div", {
+    className: "mono",
+    style: {
+      fontSize: 11,
+      color: C.inkDim,
+      letterSpacing: "0.06em"
+    }
+  }, "NET WORTH"), h("div", {
+    className: "disp font-extrabold text-3xl",
+    style: {
+      color: d >= 0 ? C.sprout : C.flare,
+      lineHeight: 1.05
+    }
+  }, signed(d), h("span", {
+    className: "mono",
+    style: {
+      fontSize: 12,
+      fontWeight: 400,
+      marginLeft: 6
+    }
+  }, d >= 0 ? "▲" : "▼", " ", Math.abs(pct).toFixed(1), "%")), h("div", {
+    className: "mono text-xs",
+    style: {
+      color: C.ink
+    }
+  }, fmt(r.nw0), " → ", fmt(r.nw1))), h(Spark, {
+    vals: r.spark
+  })), h("div", {
+    className: "flex flex-wrap gap-1.5 mt-3"
+  }, chips.map(([icon, text, color], i) => h("span", {
+    key: i,
+    className: "mono",
+    style: {
+      fontSize: 12,
+      color,
+      background: C.felt3,
+      border: `1px solid ${C.line}`,
+      borderRadius: 6,
+      padding: "4px 8px"
+    }
+  }, icon, " ", text))), h("div", {
+    className: "mono mt-2",
+    style: {
+      fontSize: 11,
+      color: C.inkDim
+    }
+  }, dateLabel(r.m0), " → ", dateLabel(r.m1), " · age ", Math.floor(START_AGE + r.m1 / 12), " · ", plural(r.props, "property", "properties"), quiet ? " · a quiet year" : ""));
+}
+
+/* ============ NET WORTH CHART ============
+   One series, so one colour: brass, a step darker than the UI brass so it sits inside the
+   lightness band for marks on a dark surface (checked with the chart palette validator
+   against the felt). Text stays in the ink colours. */
+const NW_LINE = "#C59238";
+const axisMoney = v => {
+  const a = Math.abs(v);
+  const trim = x => String(parseFloat(x.toFixed(2)));
+  return (v < 0 ? "−" : "") + (a >= 1e9 ? `$${trim(a / 1e9)}B` : a >= 1e6 ? `$${trim(a / 1e6)}M` : a >= 1e3 ? `$${trim(a / 1e3)}K` : `$${Math.round(a)}`);
+};
+const niceTicks = (lo, hi, n = 4) => {
+  const raw = Math.max(1, hi - lo) / n;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(k => k * mag).find(x => x >= raw) || 10 * mag;
+  const out = [];
+  for (let v = Math.floor(lo / step) * step; out.length < 12; v += step) {
+    out.push(v);
+    if (v >= hi) break;
+  }
+  return out;
+};
+function NetWorthModal({
+  g,
+  netWorth,
+  nextRung,
+  close
+}) {
+  const [range, setRange] = useState("all");
+  const [hi, setHi] = useState(null);
+  const [table, setTable] = useState(false);
+  const hist = g.nwHist && g.nwHist.v && g.nwHist.v.length ? g.nwHist : {
+    start: g.month,
+    v: [Math.round(netWorth)]
+  };
+  const all = [];
+  let carry = null;
+  hist.v.forEach((x, i) => {
+    if (x != null) carry = x;
+    if (carry != null) all.push({
+      m: hist.start + i,
+      v: carry
+    });
+  });
+  const live = Math.round(netWorth);
+  if (!all.length || all[all.length - 1].m < g.month) all.push({
+    m: g.month,
+    v: live
+  });else all[all.length - 1].v = live;
+  const spans = {
+    "1Y": 13,
+    "5Y": 61,
+    "10Y": 121
+  };
+  const presets = Object.keys(spans).filter(k => all.length > spans[k]).concat(["all"]);
+  const pts = range === "all" || !spans[range] ? all : all.slice(-spans[range]);
+  const tight = range !== "all" && presets.includes(range);
+  const W = 340,
+    H = 196,
+    ml = 46,
+    mr = 14,
+    mt = 34,
+    mb = 22;
+  const vals = pts.map(d => d.v);
+  const maxV = Math.max(...vals),
+    minV = Math.min(...vals);
+  const showRung = nextRung && nextRung.nw > maxV && nextRung.nw <= Math.max(maxV, 1) * 2.2;
+  const ticks = niceTicks(tight ? minV : Math.min(0, minV), showRung ? nextRung.nw : maxV, 4);
+  const y0 = ticks[0],
+    y1 = ticks[ticks.length - 1];
+  const n = pts.length;
+  const x = i => ml + (n > 1 ? i / (n - 1) : 1) * (W - ml - mr);
+  const y = v => mt + (1 - (v - y0) / (y1 - y0 || 1)) * (H - mt - mb);
+  const line = pts.map((d, i) => `${i ? "L" : "M"}${x(i).toFixed(1)} ${y(d.v).toFixed(1)}`).join(" ");
+  const base = y(Math.max(y0, Math.min(0, y1)));
+  // x labels: ages at year marks, a handful at most; dates when there is under a year to show
+  const spanYears = (n - 1) / 12;
+  const stepY = Math.max(1, Math.ceil(spanYears / 5));
+  const xt = n < 2 ? [] : spanYears < 1 ? [0, n - 1].map(i => ({
+    i,
+    label: dateLabel(pts[i].m),
+    anchor: i ? "end" : "start"
+  })) : pts.map((d, i) => ({
+    i,
+    m: d.m
+  })).filter(d => d.m % 12 === 0 && d.m / 12 % stepY === 0).map(d => ({
+    i: d.i,
+    label: `age ${START_AGE + d.m / 12}`,
+    anchor: d.i === 0 ? "start" : d.i === n - 1 ? "end" : "middle"
+  }));
+  const at = hi == null ? null : Math.max(0, Math.min(n - 1, hi));
+  const seek = e => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const px = (e.clientX - r.left) / r.width * W;
+    setHi(Math.round((px - ml) / (W - ml - mr) * (n - 1)));
+  };
+  const first = pts[0],
+    lastP = pts[n - 1];
+  const yearAgo = all.length > 12 ? all[all.length - 13].v : all[0].v;
+  const d12 = lastP.v - yearAgo;
+  const rungsDone = Math.min((g.milestones || []).length, LADDER.length);
+  const rows = all.filter((d, i) => i === 0 || i === all.length - 1 || d.m % 12 === 0).reverse();
+  const tile = (label, val, sub, color) => h("div", {
+    style: {
+      background: C.felt3,
+      borderRadius: 8,
+      padding: "7px 8px",
+      minWidth: 0
+    }
+  }, h("div", {
+    className: "mono",
+    style: {
+      fontSize: 10,
+      color: C.inkDim,
+      letterSpacing: "0.04em"
+    }
+  }, label), h("div", {
+    className: "disp font-extrabold text-lg",
+    style: {
+      color: color || C.ink,
+      lineHeight: 1.15
+    }
+  }, val), sub && h("div", {
+    className: "mono",
+    style: {
+      fontSize: 10,
+      color: C.inkDim
+    }
+  }, sub));
+  const segBtn = (id, label, active, onClick) => h("button", {
+    key: id,
+    onClick,
+    "aria-pressed": active,
+    className: "mono px-2.5 py-1",
+    style: {
+      fontSize: 11,
+      fontWeight: 600,
+      background: active ? C.brass : C.felt3,
+      color: active ? "#1A1408" : C.inkDim,
+      border: `1px solid ${active ? C.brass : C.line}`,
+      borderRadius: 6
+    }
+  }, label);
+  const tipW = 104;
+  const tipX = at == null ? 0 : Math.max(ml - 40, Math.min(W - mr - tipW + 8, x(at) - tipW / 2));
+  const falling = n > 3 && lastP.v < pts[Math.max(0, n - 1 - Math.ceil(n / 6))].v;
+  return h("div", null, h("div", {
+    className: "mono",
+    style: {
+      fontSize: 11,
+      color: C.inkDim,
+      letterSpacing: "0.08em"
+    }
+  }, "📈 NET WORTH"), h("div", {
+    className: "disp font-extrabold text-4xl",
+    style: {
+      color: C.ink,
+      lineHeight: 1.05
+    }
+  }, fmt(netWorth)), h("div", {
+    className: "mono text-xs",
+    style: {
+      color: C.inkDim
+    }
+  }, "since ", dateLabel(first.m), all.length > 1 ? ` · started at ${fmt(all[0].v)}` : ""), h("div", {
+    className: "flex items-center gap-1 mt-3"
+  }, presets.length > 1 && presets.map(k => segBtn(k, k === "all" ? "ALL" : k, range === k || k === "all" && !presets.includes(range), () => {
+    setRange(k);
+    setHi(null);
+  })), h("div", {
+    style: {
+      flex: 1
+    }
+  }), segBtn("tbl", table ? "CHART" : "TABLE", false, () => setTable(!table))), table ? h("div", {
+    className: "mt-2",
+    style: {
+      maxHeight: 260,
+      overflowY: "auto"
+    }
+  }, h("table", {
+    className: "mono w-full",
+    style: {
+      fontSize: 11,
+      borderCollapse: "collapse",
+      color: C.ink
+    }
+  }, h("thead", null, h("tr", {
+    style: {
+      color: C.inkDim
+    }
+  }, ["DATE", "AGE", "NET WORTH", "CHANGE"].map((t, i) => h("th", {
+    key: t,
+    style: {
+      padding: "4px 6px",
+      textAlign: i ? "right" : "left",
+      fontWeight: 400
+    }
+  }, t)))), h("tbody", null, rows.map((d, i) => {
+    const prev = rows[i + 1];
+    const ch = prev ? d.v - prev.v : null;
+    return h("tr", {
+      key: d.m,
+      style: {
+        borderTop: `1px solid ${C.line}`
+      }
+    }, h("td", {
+      style: {
+        padding: "4px 6px"
+      }
+    }, dateLabel(d.m)), h("td", {
+      style: {
+        padding: "4px 6px",
+        textAlign: "right"
+      }
+    }, Math.floor(START_AGE + d.m / 12)), h("td", {
+      style: {
+        padding: "4px 6px",
+        textAlign: "right",
+        fontWeight: 600
+      }
+    }, fmt(d.v)), h("td", {
+      style: {
+        padding: "4px 6px",
+        textAlign: "right",
+        color: ch == null ? C.inkDim : ch >= 0 ? C.sprout : C.flare
+      }
+    }, ch == null ? "—" : signed(ch)));
+  })))) : n < 2 ? h("div", {
+    className: "mono text-xs mt-3 px-3 py-6 text-center",
+    style: {
+      color: C.inkDim,
+      background: C.felt3,
+      borderRadius: 8
+    }
+  }, "The line starts drawing once a month has passed. Advance the clock.") : h("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    role: "img",
+    tabIndex: 0,
+    "aria-label": `Net worth from ${dateLabel(first.m)} to ${dateLabel(lastP.m)}: ${fmt(first.v)} to ${fmt(lastP.v)}. Arrow keys step through the months.`,
+    className: "mt-2",
+    style: {
+      width: "100%",
+      height: "auto",
+      display: "block",
+      touchAction: "pan-y",
+      cursor: "crosshair",
+      outlineOffset: 2
+    },
+    onPointerMove: seek,
+    onPointerDown: seek,
+    onPointerLeave: e => {
+      if (e.pointerType === "mouse") setHi(null);
+    },
+    onKeyDown: e => {
+      const cur = at == null ? n - 1 : at;
+      if (e.key === "ArrowLeft") setHi(Math.max(0, cur - 1));else if (e.key === "ArrowRight") setHi(Math.min(n - 1, cur + 1));else if (e.key === "Home") setHi(0);else if (e.key === "End") setHi(n - 1);else if (e.key === "Escape" && at != null) {
+        e.stopPropagation();
+        setHi(null);
+      } else return;
+      e.preventDefault();
+    },
+    onBlur: () => setHi(null)
+  }, ticks.map(t => h("g", {
+    key: t
+  }, h("line", {
+    x1: ml,
+    x2: W - mr,
+    y1: y(t),
+    y2: y(t),
+    stroke: C.line,
+    strokeWidth: 1
+  }), h("text", {
+    x: ml - 6,
+    y: y(t) + 3,
+    textAnchor: "end",
+    className: "mono",
+    style: {
+      fontSize: 9,
+      fill: C.inkDim,
+      fontVariantNumeric: "tabular-nums"
+    }
+  }, axisMoney(t)))), xt.map(t => h("text", {
+    key: t.i,
+    x: x(t.i),
+    y: H - 6,
+    textAnchor: t.anchor,
+    className: "mono",
+    style: {
+      fontSize: 9,
+      fill: C.inkDim
+    }
+  }, t.label)), !tight && h("path", {
+    d: `${line} L${x(n - 1).toFixed(1)} ${base.toFixed(1)} L${x(0).toFixed(1)} ${base.toFixed(1)} Z`,
+    fill: NW_LINE,
+    opacity: 0.1
+  }), showRung && h("g", null, h("line", {
+    x1: ml,
+    x2: W - mr,
+    y1: y(nextRung.nw),
+    y2: y(nextRung.nw),
+    stroke: C.inkDim,
+    strokeWidth: 1.5,
+    strokeDasharray: "6 4"
+  }), h("text", {
+    x: W - mr,
+    y: y(nextRung.nw) - 5,
+    textAnchor: "end",
+    className: "mono",
+    style: {
+      fontSize: 9,
+      fill: C.inkDim
+    }
+  }, "next rung · ", nextRung.label)), h("path", {
+    d: line,
+    fill: "none",
+    stroke: NW_LINE,
+    strokeWidth: 2,
+    strokeLinejoin: "round",
+    strokeLinecap: "round"
+  }), at == null ? h("g", null, h("circle", {
+    cx: x(n - 1),
+    cy: y(lastP.v),
+    r: 4,
+    fill: NW_LINE,
+    stroke: C.felt2,
+    strokeWidth: 2
+  }), h("text", {
+    x: x(n - 1) + 2,
+    y: y(lastP.v) + (falling ? 16 : -10),
+    textAnchor: "end",
+    className: "mono",
+    style: {
+      fontSize: 10,
+      fontWeight: 600,
+      fill: C.ink
+    }
+  }, fmt(lastP.v))) : h("g", {
+    "data-tip": at
+  }, h("line", {
+    x1: x(at),
+    x2: x(at),
+    y1: mt - 2,
+    y2: H - mb,
+    stroke: C.inkDim,
+    strokeWidth: 1
+  }), h("circle", {
+    cx: x(at),
+    cy: y(pts[at].v),
+    r: 4,
+    fill: NW_LINE,
+    stroke: C.felt2,
+    strokeWidth: 2
+  }), h("rect", {
+    x: tipX,
+    y: 1,
+    width: tipW,
+    height: 29,
+    rx: 5,
+    fill: "#0E1C16",
+    stroke: C.line
+  }), h("line", {
+    x1: tipX + 7,
+    x2: tipX + 17,
+    y1: 11,
+    y2: 11,
+    stroke: NW_LINE,
+    strokeWidth: 2,
+    strokeLinecap: "round"
+  }), h("text", {
+    x: tipX + 22,
+    y: 14,
+    className: "mono",
+    style: {
+      fontSize: 10.5,
+      fontWeight: 600,
+      fill: C.ink
+    }
+  }, fmt(pts[at].v)), h("text", {
+    x: tipX + 7,
+    y: 25,
+    className: "mono",
+    style: {
+      fontSize: 8.5,
+      fill: C.inkDim
+    }
+  }, dateLabel(pts[at].m), " · age ", Math.floor(START_AGE + pts[at].m / 12)))), !table && n >= 2 && h("div", {
+    className: "mono",
+    style: {
+      fontSize: 10,
+      color: C.inkDim
+    }
+  }, "Drag across the chart to read any month."), h("div", {
+    className: "grid grid-cols-3 gap-2 mt-3"
+  }, tile("PEAK", fmt(Math.max(g.peakNW || 0, netWorth)), g.peakMonth != null && (g.peakNW || 0) > netWorth ? dateLabel(g.peakMonth) : "right now"), tile("LAST 12 MONTHS", all.length > 1 ? signed(d12) : "—", all.length > 12 ? null : "since the start", all.length > 1 ? d12 >= 0 ? C.sprout : C.flare : C.ink), tile("LADDER", `${rungsDone}/${LADDER.length}`, nextRung ? `next: ${nextRung.label}` : "all rungs climbed")), h("button", {
+    onClick: close,
+    className: "mono text-sm px-3 py-2 mt-4",
+    style: {
+      background: C.felt3,
+      color: C.ink,
+      border: `1px solid ${C.line}`,
+      borderRadius: 6
+    }
+  }, "Close"));
+}
+
+/* ============ SKYLINE ============
+   Every deed is a building: taller as it is worth more, wider with floor area, windows lit
+   while rent is coming in. Tap one to open its deed. */
+function Skyline({
+  g,
+  onPick,
+  onLot
+}) {
+  const wall = "#2B4A3C";
+  return h("div", {
+    className: "mt-2",
+    "data-skyline": g.properties.length,
+    style: {
+      background: `linear-gradient(180deg, #0D1A14 0%, ${C.felt2} 100%)`,
+      border: `1px solid ${C.line}`,
+      borderRadius: 10,
+      padding: "8px 10px 6px"
+    }
+  }, h("div", {
+    className: "hdr-scroll",
+    style: {
+      overflowX: "auto"
+    }
+  }, h("div", {
+    className: "flex items-end",
+    style: {
+      gap: 5,
+      height: 100,
+      minWidth: "min-content",
+      borderBottom: `3px solid ${C.brassDim}`
+    }
+  }, g.properties.map(p => {
+    const tall = Math.round(Math.max(18, Math.min(80, 20 + 16 * Math.log10(Math.max(1, p.value / 100000)))));
+    const wide = Math.round(Math.max(22, Math.min(46, 22 + 8 * Math.log10(Math.max(1, (p.sqft || 2000) / 500)))));
+    const rehab = !!p.needsRehab;
+    const dark = !p.isMac && p.status === "dark";
+    const flagged = propFlags(p, g.month).length > 0;
+    const win = rehab || dark ? "#1C3329" : C.gold;
+    return h("button", {
+      key: p.id,
+      onClick: () => onPick(p),
+      className: "sky-b",
+      "data-state": rehab ? "rehab" : dark ? "dark" : "lit",
+      "aria-label": `${p.name}, worth ${fmt(p.value)}${rehab ? ", under renovation" : dark ? ", vacant" : ""}. Open its deed.`,
+      title: `${p.name} · ${fmt(p.value)}`,
+      style: {
+        display: "flex",
+        flexDirection: "column",
+        alignItems: "center",
+        justifyContent: "flex-end",
+        flex: "0 0 auto",
+        padding: 0,
+        background: "transparent",
+        border: "none"
+      }
+    }, h("div", {
+      style: {
+        fontSize: 13,
+        lineHeight: 1,
+        marginBottom: 2
+      }
+    }, rehab ? "🏗️" : dark ? "🚫" : p.emoji || "🏢"), h("div", {
+      className: "sky-body",
+      style: {
+        width: wide,
+        height: tall,
+        background: wall,
+        borderTop: `3px solid ${flagged ? C.flare : C.brass}`,
+        borderRadius: "3px 3px 0 0",
+        padding: "4px 4px 0",
+        boxSizing: "border-box"
+      }
+    }, h("div", {
+      style: {
+        width: "100%",
+        height: "100%",
+        backgroundImage: `repeating-linear-gradient(0deg, ${wall} 0 4px, transparent 4px 9px), repeating-linear-gradient(90deg, ${win} 0 4px, ${wall} 4px 7px)`,
+        opacity: 0.9
+      }
+    })));
+  }), h("button", {
+    onClick: onLot,
+    className: "sky-b",
+    "aria-label": "Empty lot. Find your next building in the market.",
+    title: "Your next building",
+    style: {
+      display: "flex",
+      flexDirection: "column",
+      alignItems: "center",
+      justifyContent: "flex-end",
+      flex: "0 0 auto",
+      padding: 0,
+      background: "transparent",
+      border: "none"
+    }
+  }, h("div", {
+    className: "sky-body mono",
+    style: {
+      width: 30,
+      height: 20,
+      border: `1px dashed ${C.brassDim}`,
+      borderBottom: "none",
+      borderRadius: "3px 3px 0 0",
+      color: C.brass,
+      fontSize: 15,
+      lineHeight: "18px",
+      textAlign: "center"
+    }
+  }, "+")))), h("div", {
+    className: "mono mt-1",
+    style: {
+      fontSize: 10,
+      color: C.inkDim
+    }
+  }, "Taller = worth more · lit = rented · tap for the deed"));
 }
 
 /* ============ SUBCOMPONENTS ============ */
@@ -5114,7 +6021,7 @@ function DeathScreen({
   }, h("div", {
     className: "mono",
     style: {
-      fontSize: 9,
+      fontSize: 10,
       color: C.inkDim,
       letterSpacing: "0.08em"
     }
@@ -5126,7 +6033,7 @@ function DeathScreen({
   }, val), sub && h("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, sub));
@@ -5185,7 +6092,7 @@ function DeathScreen({
       key: x.nw,
       className: "mono",
       style: {
-        fontSize: 10,
+        fontSize: 11,
         color: C.sprout,
         border: `1px solid ${C.line}`,
         borderRadius: 4,
@@ -5270,7 +6177,7 @@ function LadderModal({
     }, hit ? "✓ " : next ? "▸ " : "", r.label, " · ", r.title.toUpperCase()), h("div", {
       className: "mono whitespace-nowrap",
       style: {
-        fontSize: 10,
+        fontSize: 11,
         color: C.inkDim
       }
     }, hit ? rec && rec.m != null ? `${dateLabel(rec.m)} · age ${Math.floor(START_AGE + rec.m / 12)}` : "reached" : next ? `${pct.toFixed(0)}% there` : "")), opened.length > 0 && h("div", {
@@ -5396,7 +6303,7 @@ function Splash({
   }, "START THE EMPIRE ▸"), /*#__PURE__*/React.createElement("div", {
     className: "mono text-xs mt-3",
     style: {
-      color: "#6E7C6C"
+      color: C.inkDim
     }
   }, "A starter deal · Lone Star Fuel & Go + Golden Skewer Grill"), runs && runs.length > 0 && h("div", {
     className: "mt-5 text-left",
@@ -5459,7 +6366,7 @@ function Stat({
   return /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, label), /*#__PURE__*/React.createElement("div", {
@@ -5493,7 +6400,7 @@ function TierBadge({
     ...glossProps("tier" + tierIdx),
     className: "mono term-badge",
     style: {
-      fontSize: compact ? 9 : 10,
+      fontSize: compact ? 10 : 11,
       color: t.color,
       border: `1px solid ${t.color}`,
       borderRadius: 4,
@@ -5511,7 +6418,7 @@ function LeaseBadge({
     ...glossProps("lease" + l.code),
     className: "mono term-badge",
     style: {
-      fontSize: compact ? 9 : 10,
+      fontSize: compact ? 10 : 11,
       color: C.inkDim,
       border: `1px solid ${C.line}`,
       borderRadius: 4,
@@ -5668,7 +6575,7 @@ function PropertyCard({
     key: f.k,
     className: "mono",
     style: {
-      fontSize: 9,
+      fontSize: 10,
       color: f.color,
       border: `1px solid ${f.color}`,
       borderRadius: 4,
@@ -5690,7 +6597,7 @@ function PropertyCard({
     className: "mono",
     title: "Tap to cycle insurance deductible plan",
     style: {
-      fontSize: 9,
+      fontSize: 10,
       color: C.gold,
       background: "transparent",
       border: `1px solid ${C.gold}`,
@@ -5702,7 +6609,7 @@ function PropertyCard({
     className: "mono",
     title: mgr.name,
     style: {
-      fontSize: 9,
+      fontSize: 10,
       color: "#C9A9E8",
       border: `1px solid #C9A9E8`,
       borderRadius: 4,
@@ -5712,7 +6619,7 @@ function PropertyCard({
   }, "🧑‍💼 ", "★".repeat(Math.max(1, Math.round(mgr.rep)))), p.isMac ? /*#__PURE__*/React.createElement("span", {
     className: "mono",
     style: {
-      fontSize: 9,
+      fontSize: 10,
       color: C.inkDim,
       border: `1px solid ${C.line}`,
       borderRadius: 4,
@@ -5749,7 +6656,7 @@ function PropertyCard({
     className: "grid grid-cols-3 gap-3 mono text-sm"
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "VALUE"), /*#__PURE__*/React.createElement("div", {
@@ -5758,7 +6665,7 @@ function PropertyCard({
     }
   }, fmt(p.value))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "LOAN ", free ? "" : `@ ${(p.loan.rate * 100).toFixed(2)}%`), /*#__PURE__*/React.createElement("div", {
@@ -5767,7 +6674,7 @@ function PropertyCard({
     }
   }, free ? "FREE & CLEAR" : fmt(p.loan.balance))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "EQUITY"), /*#__PURE__*/React.createElement("div", {
@@ -5836,7 +6743,7 @@ function PropertyCard({
   })), /*#__PURE__*/React.createElement("div", {
     className: "mono flex justify-between mt-1",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, /*#__PURE__*/React.createElement("span", null, eqPct.toFixed(0), "% EQUITY"), !free && /*#__PURE__*/React.createElement("span", null, fmt(p.loan.payment), "/mo debt service")), isDark && !p.needsRehab && /*#__PURE__*/React.createElement("div", {
@@ -5869,7 +6776,7 @@ function PropertyCard({
       color: C.gold,
       border: `1px solid ${C.gold}`,
       borderRadius: 4,
-      fontSize: 10
+      fontSize: 11
     }
   }, /*#__PURE__*/React.createElement("div", {
     className: "disp font-extrabold",
@@ -5957,7 +6864,7 @@ function DealCard({
       right: 10,
       background: C.gold,
       color: "#1A1408",
-      fontSize: 9,
+      fontSize: 10,
       fontWeight: 700,
       padding: "2px 6px",
       borderRadius: 4
@@ -5970,7 +6877,7 @@ function DealCard({
       right: 10,
       background: "#C9A9E8",
       color: "#241A30",
-      fontSize: 9,
+      fontSize: 10,
       fontWeight: 700,
       padding: "2px 6px",
       borderRadius: 4
@@ -5983,7 +6890,7 @@ function DealCard({
       right: 10,
       background: C.sprout,
       color: "#0E2219",
-      fontSize: 9,
+      fontSize: 10,
       fontWeight: 700,
       padding: "2px 6px",
       borderRadius: 4
@@ -5996,7 +6903,7 @@ function DealCard({
       left: 10,
       background: C.gold,
       color: "#1A1408",
-      fontSize: 9,
+      fontSize: 10,
       fontWeight: 700,
       padding: "2px 6px",
       borderRadius: 4
@@ -6019,7 +6926,7 @@ function DealCard({
   }))), /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, d.sub, " · ", d.sqft.toLocaleString(), " SF"), /*#__PURE__*/React.createElement("div", {
@@ -6060,8 +6967,8 @@ function DealCard({
   }, "LTV"), " · Min cash ", fmt(minCashNeeded)), !d.hot && /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
-      color: "#6E7C6C"
+      fontSize: 11,
+      color: C.inkDim
     }
   }, "On market ~", d.ttl, "mo more"), /*#__PURE__*/React.createElement("button", {
     onClick: onView,
@@ -6148,7 +7055,7 @@ function TenantModal({
     }, "Lone Star Fuel & Go (franchisee-operated)"), /*#__PURE__*/React.createElement("span", {
       className: "mono",
       style: {
-        fontSize: 10,
+        fontSize: 11,
         color: C.brass,
         border: `1px solid ${C.brass}`,
         borderRadius: 4,
@@ -6196,7 +7103,7 @@ function TenantModal({
     }, "Golden Skewer Grill (independent operator)"), /*#__PURE__*/React.createElement("span", {
       className: "mono",
       style: {
-        fontSize: 10,
+        fontSize: 11,
         color: C.inkDim,
         border: `1px solid ${C.line}`,
         borderRadius: 4,
@@ -6600,7 +7507,7 @@ function RefiModal({
     }
   }, /*#__PURE__*/React.createElement("div", {
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "CURRENT"), /*#__PURE__*/React.createElement("div", {
@@ -6610,7 +7517,7 @@ function RefiModal({
   }, (p.loan.rate * 100).toFixed(2), "% · ", fmt(p.loan.payment), "/mo"), /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "Balance ", fmtFull(oldBalance))), /*#__PURE__*/React.createElement("div", {
@@ -6621,7 +7528,7 @@ function RefiModal({
     }
   }, /*#__PURE__*/React.createElement("div", {
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "TODAY'S MARKET RATE"), /*#__PURE__*/React.createElement("div", {
@@ -6631,7 +7538,7 @@ function RefiModal({
   }, (newRate * 100).toFixed(2), "%"), /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, rateImprovement > 0 ? `${(rateImprovement * 100).toFixed(2)}pt better` : rateImprovement < 0 ? `${(Math.abs(rateImprovement) * 100).toFixed(2)}pt worse` : "unchanged"))), /*#__PURE__*/React.createElement("div", {
@@ -6862,7 +7769,7 @@ function ReserveModal({
     }
   }, /*#__PURE__*/React.createElement("div", {
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "OPERATING CASH"), /*#__PURE__*/React.createElement("div", {
@@ -6877,7 +7784,7 @@ function ReserveModal({
     }
   }, /*#__PURE__*/React.createElement("div", {
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "RESERVE"), /*#__PURE__*/React.createElement("div", {
@@ -6992,7 +7899,7 @@ function CreditLineModal({
     }
   }, /*#__PURE__*/React.createElement("div", {
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "CAPACITY"), /*#__PURE__*/React.createElement("div", {
@@ -7007,7 +7914,7 @@ function CreditLineModal({
     }
   }, /*#__PURE__*/React.createElement("div", {
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "DRAWN"), /*#__PURE__*/React.createElement("div", {
@@ -7022,7 +7929,7 @@ function CreditLineModal({
     }
   }, /*#__PURE__*/React.createElement("div", {
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "AVAILABLE"), /*#__PURE__*/React.createElement("div", {
@@ -7154,7 +8061,7 @@ function SellModal({
   }, /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim,
       marginBottom: 2
     }
@@ -7256,7 +8163,7 @@ function TreasuryModal({
   }, "📈 Market Tracker — Rates & Sectors"), /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim,
       marginTop: 2
     }
@@ -7273,7 +8180,7 @@ function TreasuryModal({
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "CURRENT 5Y UST"), /*#__PURE__*/React.createElement("div", {
@@ -7284,7 +8191,7 @@ function TreasuryModal({
   }, (cur * 100).toFixed(2), "%"), /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.gold
     }
   }, "2Y UST ", (shortCur * 100).toFixed(2), "%")), /*#__PURE__*/React.createElement("div", {
@@ -7334,7 +8241,7 @@ function TreasuryModal({
   })), /*#__PURE__*/React.createElement("div", {
     className: "flex gap-4 mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       marginTop: -4
     }
   }, /*#__PURE__*/React.createElement("span", {
@@ -7361,7 +8268,7 @@ function TreasuryModal({
   }, /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim,
       letterSpacing: "0.08em"
     }
@@ -7391,7 +8298,7 @@ function TreasuryModal({
   }, /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim,
       letterSpacing: "0.08em",
       marginBottom: 6
@@ -7450,7 +8357,7 @@ function TreasuryModal({
   }), /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 9,
+      fontSize: 10,
       color: C.inkDim,
       marginTop: 5
     }
@@ -7522,7 +8429,7 @@ function PerfModal({
   }, "📊 Performance"), /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim,
       marginTop: 2
     }
@@ -7546,7 +8453,7 @@ function PerfModal({
   }, /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "BLENDED IRR"), /*#__PURE__*/React.createElement("div", {
@@ -7557,7 +8464,7 @@ function PerfModal({
   }, pct(blended))), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "EQUITY MULTIPLE"), /*#__PURE__*/React.createElement("div", {
@@ -7568,7 +8475,7 @@ function PerfModal({
   }, eqMult.toFixed(2), "x")), /*#__PURE__*/React.createElement("div", null, /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "INVESTED"), /*#__PURE__*/React.createElement("div", {
@@ -7581,7 +8488,7 @@ function PerfModal({
   }, /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim,
       marginBottom: 4
     }
@@ -7614,7 +8521,7 @@ function PerfModal({
   })), /*#__PURE__*/React.createElement("div", {
     className: "flex gap-4 mt-1 flex-wrap mono",
     style: {
-      fontSize: 10
+      fontSize: 11
     }
   }, /*#__PURE__*/React.createElement("span", {
     style: {
@@ -7636,7 +8543,7 @@ function PerfModal({
   }, /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim,
       marginBottom: 4
     }
@@ -7672,7 +8579,7 @@ function PerfModal({
   }, fmt(g.nolCarryforward)))), /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 9,
+      fontSize: 10,
       color: C.inkDim,
       marginTop: 3
     }
@@ -7714,13 +8621,13 @@ function PerfModal({
   }, pct(perf.irr), /*#__PURE__*/React.createElement("span", {
     className: "mono",
     style: {
-      fontSize: 9,
+      fontSize: 10,
       color: C.inkDim
     }
   }, " IRR"))), /*#__PURE__*/React.createElement("div", {
     className: "mono flex flex-wrap gap-x-4 gap-y-1 mt-1",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, /*#__PURE__*/React.createElement("span", null, "CoC ", pct(perf.coc)), /*#__PURE__*/React.createElement("span", null, "Multiple ", perf.eqMult.toFixed(2), "x"), /*#__PURE__*/React.createElement("span", null, "In ", fmt(perf.invested)), /*#__PURE__*/React.createElement("span", null, "CF ", fmt(perf.cumCF)), /*#__PURE__*/React.createElement("span", null, "Held ", (perf.held / 12).toFixed(1), "yr"), p.trackStart > (p.boughtMonth || 0) && /*#__PURE__*/React.createElement("span", {
@@ -7827,7 +8734,7 @@ function ManagersModal({
       onClick: () => fireManager(mg.id),
       className: "mono px-2 py-1",
       style: {
-        fontSize: 10,
+        fontSize: 11,
         background: "transparent",
         color: C.flare,
         border: `1px solid ${C.flare}`,
@@ -7853,7 +8760,7 @@ function ManagersModal({
         title: otherMgr ? `Managed by ${otherMgr.name}` : cityBlock ? `${mg.name} works ${mg.city} only` : full ? "At capacity" : "",
         className: "mono px-2 py-1",
         style: {
-          fontSize: 10,
+          fontSize: 11,
           background: assigned ? "#3A2E4A" : C.felt2,
           color: assigned ? "#C9A9E8" : blocked ? C.inkDim : C.ink,
           border: `1px solid ${assigned ? "#C9A9E8" : C.line}`,
@@ -7895,7 +8802,7 @@ function ManagersModal({
   }, c.name, " ", /*#__PURE__*/React.createElement("span", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.gold
     }
   }, (c.feePct * 100).toFixed(1), "% fee")), /*#__PURE__*/React.createElement("div", {
@@ -7907,7 +8814,7 @@ function ManagersModal({
   }, "\"", c.blurb, "\""), c.checked && /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: "#8FC7D9",
       marginTop: 2
     }
@@ -8020,7 +8927,7 @@ function OMModal({
   }, h("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim,
       letterSpacing: "0.04em",
       lineHeight: 1.25
@@ -8034,7 +8941,7 @@ function OMModal({
   }, val), sub && h("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, sub));
@@ -8062,7 +8969,7 @@ function OMModal({
   }, vd.icon, " ", ...vd.parts), h("div", {
     className: "mono mt-1",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "Tap any dotted term for what it means."));
@@ -8363,7 +9270,7 @@ function OMModal({
   }, "STRUCTURE THE DEBT"), /*#__PURE__*/React.createElement("div", {
     className: "mono",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       color: C.inkDim
     }
   }, "Bank: ≥", Math.round((1 - d.ltv) * 100), "% down · ≤", d.amortYears, "-yr am")), /*#__PURE__*/React.createElement("div", {
@@ -8393,7 +9300,7 @@ function OMModal({
     onClick: () => setDownPctUI(v),
     className: "mono px-2 py-1",
     style: {
-      fontSize: 10,
+      fontSize: 11,
       background: Math.round(chosenFrac * 100) === v ? C.brass : C.felt3,
       color: Math.round(chosenFrac * 100) === v ? "#1A1408" : C.ink,
       border: `1px solid ${C.line}`,
@@ -8620,7 +9527,7 @@ class ErrorBoundary extends React.Component {
         }
       }, "Your save is untouched. Try reloading first — this often clears it. If it keeps happening, resetting the save will fix it, but you'll lose your progress."), React.createElement("div", {
         style: {
-          fontSize: 10,
+          fontSize: 11,
           color: "#8A8172",
           marginTop: 10,
           wordBreak: "break-word",

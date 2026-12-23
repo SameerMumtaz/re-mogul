@@ -1860,6 +1860,101 @@ const prepayPenaltyFor = (loan, m) => {
   return Math.round(loan.balance * pct);
 };
 
+/* ============ SALES, OFFERS & TENANT STRESS (shared by the tick and the decision cards) ============ */
+/* One sale path for the SELL button and for accepted purchase offers.
+   `offer`, when given, is the price in place of the appraised value. */
+function applySale(s, propId, mode, logs, offer) {
+  const idx = s.properties.findIndex(x => x.id === propId);
+  if (idx < 0) return false;
+  const p = s.properties[idx];
+  /* vacant buildings trade at a discount — buyers price the lease-up risk */
+  const saleValue = offer != null ? offer : p.status === "dark" ? p.value * 0.88 : p.value;
+  const prepayPen = prepayPenaltyFor(p.loan, s.month);
+  const proceeds = saleValue * 0.95 - p.loan.balance - prepayPen;
+  const held = s.month - (p.boughtMonth || 0);
+  const stax = saleTax(p.basis, saleValue, held);
+  if (prepayPen > 0) logs.push({
+    m: s.month,
+    t: `Prepayment penalty on the ${p.name} note: −${fmt(prepayPen)} (step-down schedule).`,
+    k: "warn"
+  });
+  if (mode === "cash") {
+    s.cash += proceeds - stax.total;
+    logs.push({
+      m: s.month,
+      t: `Sold ${p.name} for ${fmt(saleValue)}${offer != null ? " to an unsolicited buyer" : p.status === "dark" ? " (vacant, −12%)" : ""}. Tax: ${fmt(stax.recaptureTax)} recapture + ${fmt(stax.ltcgTax)} LTCG + ${fmt(stax.niitTax)} NIIT = ${fmt(stax.total)}. Net: +${fmt(proceeds - stax.total)}.`,
+      k: "good"
+    });
+  } else {
+    s.escrow = {
+      amount: (s.escrow ? s.escrow.amount : 0) + proceeds,
+      gain: (s.escrow ? s.escrow.gain : 0) + stax.totalGain,
+      taxDeferred: (s.escrow && s.escrow.taxDeferred ? s.escrow.taxDeferred : 0) + stax.total,
+      relinquished: (s.escrow ? s.escrow.relinquished || 0 : 0) + saleValue * 0.95,
+      deadline: s.month + 6
+    };
+    logs.push({
+      m: s.month,
+      t: `Sold ${p.name} via 1031. ${fmt(proceeds)} to escrow — ${fmt(stax.total)} of tax deferred. Must replace ${fmt(s.escrow.relinquished)} of value within 6 months or the shortfall becomes boot.`,
+      k: "warn"
+    });
+  }
+  s.properties.splice(idx, 1);
+  (s.managers || []).forEach(mg => {
+    mg.props = mg.props.filter(x => x !== propId);
+    if (!mg.props.length) mg.city = null;
+  });
+  return true;
+}
+/* what a sale at `price` would put in your pocket, for the offer card */
+const salePreview = (p, price, m) => {
+  const proceeds = price * 0.95 - p.loan.balance - prepayPenaltyFor(p.loan, m);
+  const tax = saleTax(p.basis, price, m - (p.boughtMonth || 0)).total;
+  return {
+    proceeds,
+    tax,
+    net: proceeds - tax
+  };
+};
+const OFFER_BUYERS = ["A 1031 buyer out of California", "Hillcrest Capital Partners", "A Houston family office", "Brazos Net Lease REIT", "A dentist-led investor group", "Lone Pine Realty Fund", "An owner-user next door", "Trinity River Holdings"];
+const offerCard = (s, p, price, buyer, final) => {
+  const pv = salePreview(p, price, s.month);
+  const pct = (price / p.value - 1) * 100;
+  const io = incomeOpexFor(p, s.month);
+  const netMo = io.income - io.opex - (p.loan.balance > 0 ? p.loan.payment : 0);
+  return {
+    kind: "decision",
+    tone: pct >= 0 ? "offer" : undefined,
+    propId: p.id,
+    offerPrice: price,
+    buyer,
+    title: `📨 Offer on ${p.name}`,
+    body: `${buyer} will pay ${fmt(price)} — ${Math.abs(pct).toFixed(0)}% ${pct >= 0 ? "over" : "under"} the ${fmt(p.value)} appraisal${final ? ", and that is their final number" : ""}. After 5% selling costs and paying off the ${fmt(p.loan.balance)} loan you would clear ${fmt(pv.proceeds)}. Cashing out costs about ${fmt(pv.tax)} in tax; a 1031 defers it. The building nets you ${netMo >= 0 ? "+" : ""}${fmt(netMo)}/mo today.`,
+    options: [{
+      label: `💰 Sell — cash out (≈ ${fmt(pv.net)} after tax)`,
+      id: "offer-cash"
+    }, {
+      label: "🔁 Sell into a 1031 exchange",
+      id: "offer-1031"
+    }, ...(final ? [] : [{
+      label: "🎲 Counter 6% higher — they may walk",
+      id: "offer-counter"
+    }]), {
+      label: "✋ Not for sale",
+      id: "offer-decline"
+    }]
+  };
+};
+/* a tenant you carried through a rough patch is far less likely to fold; one you squeezed is more likely */
+const tenantStress = (p, m) => (p.reliefShieldUntil || 0) > m ? 0.25 : (p.strainedUntil || 0) > m ? 3 : 1;
+function goDark(s, p, m) {
+  const tier = CREDIT_TIERS[p.tierIdx];
+  const reg = REGIMES[s.regime] || REGIMES.expansion;
+  const mg = mgrFor(s, p.id);
+  p.status = "dark";
+  p.darkUntil = m + Math.max(2, Math.round(randInt(tier.downMonths[0], tier.downMonths[1]) * reg.downMult * (1 - sectorDemand(s, p.bizKind) * 0.25) * (mg ? 1.25 - mg.skill * 0.5 : 1)));
+}
+
 /* ============ MAIN APP ============ */
 function App() {
   const [g, setG] = useState(() => loadSave() || defaultGameState());
@@ -2310,7 +2405,7 @@ function App() {
                   p.leaseOptions = genLeaseOptions(p.tierIdx, lyR[1]); // fresh option package on a brand-new negotiated term
                   addLog(`${p.tenantName} renewed at ${p.name} — ${Math.round(p.leaseMonthsLeft / 12)} more years, ${escalLabel(p.escal)}.`, "good");
                 }
-              } else if (Math.random() < tier.defaultRiskMo * reg.riskMult) vacated = true;
+              } else if (Math.random() < tier.defaultRiskMo * reg.riskMult * tenantStress(p, m)) vacated = true;
               if (vacated) {
                 p.status = "dark";
                 p.darkUntil = m + Math.max(2, Math.round(randInt(tier.downMonths[0], tier.downMonths[1]) * reg.downMult * (1 - sectorDemand(s, p.bizKind) * 0.25) * (mg ? 1.25 - mg.skill * 0.5 : 1)));
@@ -2680,6 +2775,64 @@ function App() {
           }
         }
 
+        /* ---- deferred rent comes due: repaid if that tenant is still in business ---- */
+        s.properties.forEach(p => {
+          if (!p.deferral || m < p.deferral.due) return;
+          if (p.status === "occupied" && p.tenantName === p.deferral.tenant) {
+            s.cash += p.deferral.amount;
+            p.flowAdj = (p.flowAdj || 0) + p.deferral.amount;
+            addLog(`${p.tenantName} repaid the ${fmt(p.deferral.amount)} of deferred rent at ${p.name}, as agreed.`, "good");
+          } else addLog(`The ${fmt(p.deferral.amount)} of rent you deferred at ${p.name} is gone — ${p.deferral.tenant} is no longer there to repay it.`, "bad");
+          p.deferral = null;
+        });
+
+        /* ---- things that land on your desk: an unsolicited offer on a building, or a tenant
+           asking for rent relief. Real choices with a cost either way. One at most every
+           several months no matter how big the portfolio is, so they never turn into spam. ---- */
+        if (!s.queue.length && m >= (s.nextEventMonth == null ? 5 : s.nextEventMonth) && Math.random() < 0.14) {
+          const offerable = s.properties.filter(p => !p.needsRehab && (p.isMac ? p.kabobs.status !== "dark" : p.status === "occupied") && m - (p.boughtMonth || 0) >= 6);
+          const reliefable = s.properties.filter(p => !p.isMac && p.tierIdx > 0 && p.status === "occupied" && (p.freeRentMonthsLeft || 0) === 0 && p.leaseMonthsLeft > 12 && (p.reliefUntil || 0) <= m && !p.deferral);
+          const wantRelief = Math.random() < (s.regime === "recession" ? 0.7 : 0.4);
+          let fired = false;
+          if (wantRelief && reliefable.length || !offerable.length && reliefable.length) {
+            const p = reliefable[weighted(reliefable.map(x => [0.3, 0.8, 1.5, 2.2][x.tierIdx] || 1))];
+            const rent = incomeOpexFor(p, m).income;
+            const cost = Math.max(100, Math.round(rent * 1.5 / 100) * 100);
+            const foldPct = Math.min(0.6, ([0.05, 0.12, 0.25, 0.40][p.tierIdx] || 0.25) * (s.regime === "recession" ? 1.4 : 1));
+            s.queue.push({
+              kind: "decision",
+              propId: p.id,
+              reliefCost: cost,
+              foldPct,
+              title: `🙏 Rent relief request — ${p.name}`,
+              body: `${p.tenantName} (${CREDIT_TIERS[p.tierIdx].tier}) says sales are down and asks for 3 months at half rent — ${fmt(cost)} in all. Hold them to the lease and your read is about a ${Math.round(foldPct * 100)}% chance they fold and the suite goes dark, which would cost ${fmt(rent)}/mo in lost rent until it re-leases.`,
+              options: [{
+                label: `🤝 Grant it (−${fmt(cost)}) — they add a year to the lease`,
+                id: "relief-grant"
+              }, {
+                label: `📝 Defer it — they repay ${fmt(cost)} in 12 months`,
+                id: "relief-defer"
+              }, {
+                label: "🚫 Hold them to the lease",
+                id: "relief-refuse"
+              }]
+            });
+            addLog(`${p.tenantName} at ${p.name} asked for rent relief.`, "warn");
+            fired = true;
+          } else if (offerable.length) {
+            const p = pick(offerable);
+            const prem = s.regime === "recession" ? -randRange(0.06, 0.18) : s.regime === "boom" ? randRange(0.08, 0.22) : randRange(0.03, 0.15);
+            const price = Math.round(p.value * (1 + prem) / 5000) * 5000;
+            if (salePreview(p, price, m).proceeds > 0) {
+              const buyer = pick(OFFER_BUYERS);
+              s.queue.push(offerCard(s, p, price, buyer, false));
+              addLog(`📨 ${buyer} made an unsolicited ${fmt(price)} offer on ${p.name}.`, "info");
+              fired = true;
+            }
+          }
+          if (fired) s.nextEventMonth = m + randInt(4, 8);
+        }
+
         /* ---- a hot listing you can actually close stops the clock, once per listing.
            Without this +6/+12 would fast-forward straight past the best deals. ---- */
         {
@@ -2787,6 +2940,99 @@ function App() {
       const s = JSON.parse(JSON.stringify(prev));
       const mac = s.properties.find(p => p.isMac);
       const logs = [];
+      const followUps = [];
+      if (id && id.indexOf("offer-") === 0) {
+        const q = s.queue[0];
+        const p = s.properties.find(x => x.id === q.propId);
+        if (p) {
+          if (id === "offer-cash" || id === "offer-1031") applySale(s, p.id, id === "offer-cash" ? "cash" : "1031", logs, q.offerPrice);else if (id === "offer-counter") {
+            if (Math.random() < 0.5) {
+              const np = Math.round(q.offerPrice * 1.06 / 5000) * 5000;
+              followUps.push(offerCard(s, p, np, q.buyer, true));
+              logs.push({
+                m: s.month,
+                t: `${q.buyer} came up to ${fmt(np)} on ${p.name} — their final number.`,
+                k: "good"
+              });
+            } else logs.push({
+              m: s.month,
+              t: `${q.buyer} walked away from ${p.name} rather than pay more. The ${fmt(q.offerPrice)} offer is gone.`,
+              k: "warn"
+            });
+          } else logs.push({
+            m: s.month,
+            t: `You turned down the ${fmt(q.offerPrice)} offer on ${p.name}.`,
+            k: "info"
+          });
+        }
+      }
+      if (id && id.indexOf("relief-") === 0) {
+        const q = s.queue[0];
+        const p = s.properties.find(x => x.id === q.propId);
+        if (p && p.status === "occupied") {
+          const m = s.month;
+          const fold = () => {
+            goDark(s, p, m);
+            followUps.push({
+              kind: "alert",
+              title: `🏚️ Tenant folded — ${p.name}`,
+              body: `${p.tenantName} could not make it work and is out. Rent stops now; carrying costs continue until the suite re-leases around ${dateLabel(p.darkUntil)}.`
+            });
+          };
+          if (id === "relief-grant") {
+            s.cash -= q.reliefCost;
+            p.flowAdj = (p.flowAdj || 0) - q.reliefCost;
+            p.leaseMonthsLeft += 12;
+            p.reliefShieldUntil = m + 12;
+            p.reliefUntil = m + 24;
+            logs.push({
+              m,
+              t: `Granted ${p.tenantName} 3 months at half rent at ${p.name} (−${fmt(q.reliefCost)}). They added a year to the lease and are on firmer footing.`,
+              k: "good"
+            });
+          } else if (id === "relief-defer") {
+            s.cash -= q.reliefCost;
+            p.flowAdj = (p.flowAdj || 0) - q.reliefCost;
+            p.reliefUntil = m + 24;
+            if (Math.random() < q.foldPct * 0.35) {
+              logs.push({
+                m,
+                t: `Deferred ${fmt(q.reliefCost)} of rent for ${p.tenantName} at ${p.name} — it was not enough. They folded anyway and the deferral is lost.`,
+                k: "bad"
+              });
+              fold();
+            } else {
+              p.deferral = {
+                amount: q.reliefCost,
+                due: m + 12,
+                tenant: p.tenantName
+              };
+              logs.push({
+                m,
+                t: `Deferred ${fmt(q.reliefCost)} of rent for ${p.tenantName} at ${p.name}. They owe it back in ${dateLabel(m + 12)}, if they are still standing.`,
+                k: "warn"
+              });
+            }
+          } else {
+            p.reliefUntil = m + 18;
+            if (Math.random() < q.foldPct) {
+              logs.push({
+                m,
+                t: `You held ${p.tenantName} to the lease at ${p.name}. They folded — suite dark.`,
+                k: "bad"
+              });
+              fold();
+            } else {
+              p.strainedUntil = m + 12;
+              logs.push({
+                m,
+                t: `You held ${p.tenantName} to the lease at ${p.name}. They found the rent, but they are stretched thin for the next year.`,
+                k: "warn"
+              });
+            }
+          }
+        }
+      }
       if (id === "hot-mute") {
         s.hotPause = false;
         logs.push({
@@ -2947,6 +3193,7 @@ function App() {
         }
       }
       s.queue.shift();
+      if (followUps.length) s.queue.unshift(...followUps);
       s.log = [...logs, ...s.log].slice(0, 70);
       return s;
     });
@@ -3112,47 +3359,8 @@ function App() {
   const sellProp = (propId, mode) => {
     setG(prev => {
       const s = JSON.parse(JSON.stringify(prev));
-      const idx = s.properties.findIndex(x => x.id === propId);
-      if (idx < 0) return prev;
-      const p = s.properties[idx];
-      /* vacant buildings trade at a discount — buyers price the lease-up risk */
-      const saleValue = p.status === "dark" ? p.value * 0.88 : p.value;
-      const prepayPen = prepayPenaltyFor(p.loan, s.month);
-      const proceeds = saleValue * 0.95 - p.loan.balance - prepayPen;
-      const held = s.month - (p.boughtMonth || 0);
-      const stax = saleTax(p.basis, saleValue, held);
       const logs = [];
-      if (prepayPen > 0) logs.push({
-        m: s.month,
-        t: `Prepayment penalty on the ${p.name} note: −${fmt(prepayPen)} (step-down schedule).`,
-        k: "warn"
-      });
-      if (mode === "cash") {
-        s.cash += proceeds - stax.total;
-        logs.push({
-          m: s.month,
-          t: `Sold ${p.name} for ${fmt(saleValue)}${p.status === "dark" ? " (vacant, −12%)" : ""}. Tax: ${fmt(stax.recaptureTax)} recapture + ${fmt(stax.ltcgTax)} LTCG + ${fmt(stax.niitTax)} NIIT = ${fmt(stax.total)}. Net: +${fmt(proceeds - stax.total)}.`,
-          k: "good"
-        });
-      } else {
-        s.escrow = {
-          amount: (s.escrow ? s.escrow.amount : 0) + proceeds,
-          gain: (s.escrow ? s.escrow.gain : 0) + stax.totalGain,
-          taxDeferred: (s.escrow && s.escrow.taxDeferred ? s.escrow.taxDeferred : 0) + stax.total,
-          relinquished: (s.escrow ? s.escrow.relinquished || 0 : 0) + saleValue * 0.95,
-          deadline: s.month + 6
-        };
-        logs.push({
-          m: s.month,
-          t: `Sold ${p.name} via 1031. ${fmt(proceeds)} to escrow — ${fmt(stax.total)} of tax deferred. Must replace ${fmt(s.escrow.relinquished)} of value within 6 months or the shortfall becomes boot.`,
-          k: "warn"
-        });
-      }
-      s.properties.splice(idx, 1);
-      (s.managers || []).forEach(mg => {
-        mg.props = mg.props.filter(x => x !== propId);
-        if (!mg.props.length) mg.city = null;
-      });
+      if (!applySale(s, propId, mode, logs)) return prev;
       s.log = [...logs, ...s.log].slice(0, 70);
       return s;
     });

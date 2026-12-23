@@ -273,6 +273,48 @@ const unlockedAt = i => {
   const lo = i === 0 ? START_CEILING : LADDER[i - 1].ceiling;
   return DEAL_TYPES.filter(t => t.priceRange[0] > lo && t.priceRange[0] <= LADDER[i].ceiling);
 };
+/* Finished runs are kept on this device, separate from the save, so a new game never erases them. */
+const RUNS_KEY = "re-mogul-runs-v1";
+const newRunId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+const loadRuns = () => {
+  try {
+    const r = JSON.parse(localStorage.getItem(RUNS_KEY) || "[]");
+    return Array.isArray(r) ? r : [];
+  } catch (e) {
+    return [];
+  }
+};
+const runRecord = (s, cause) => {
+  const nw = netWorthOf(s);
+  const rungs = Math.min((s.milestones || []).length, LADDER.length);
+  const st = s.stats || {};
+  return {
+    id: s.runId,
+    cause,
+    endedAt: new Date().toISOString().slice(0, 10),
+    age: Math.floor(START_AGE + s.month / 12),
+    years: Math.floor(s.month / 12),
+    nw: Math.round(nw),
+    peak: Math.round(Math.max(s.peakNW || 0, nw)),
+    props: s.properties.length,
+    bought: st.bought || 0,
+    sold: st.sold || 0,
+    ach: s.ach.length,
+    rungs,
+    title: rungs ? LADDER[rungs - 1].title : "Landlord"
+  };
+};
+/* keeps the ten best by final net worth; re-filing the same run replaces its entry */
+const fileRun = rec => {
+  const runs = loadRuns().filter(r => r.id !== rec.id);
+  runs.push(rec);
+  runs.sort((a, b) => b.nw - a.nw);
+  const kept = runs.slice(0, 10);
+  try {
+    localStorage.setItem(RUNS_KEY, JSON.stringify(kept));
+  } catch (e) {}
+  return kept;
+};
 const netWorthOf = s => s.cash + (s.reserve || 0) + (s.escrow ? s.escrow.amount : 0) + s.properties.reduce((a, p) => a + p.value - p.loan.balance, 0) - (s.creditLine && s.creditLine.drawn || 0);
 const START_CASH = 30000;
 const START_AGE = 25;
@@ -333,7 +375,15 @@ function defaultGameState() {
     spreadDrift: 0,
     milestones: [],
     firstDealDone: false,
-    hotPause: true
+    hotPause: true,
+    runId: newRunId(),
+    peakNW: 0,
+    peakMonth: 0,
+    stats: {
+      bought: 0,
+      sold: 0,
+      biggest: null
+    }
   };
 }
 function loadSave() {
@@ -427,6 +477,16 @@ function loadSave() {
       }
       if (parsed.firstDealDone === undefined) parsed.firstDealDone = parsed.properties.some(p => !p.isMac);
       if (parsed.hotPause === undefined) parsed.hotPause = true;
+      if (!parsed.runId) parsed.runId = newRunId();
+      if (!parsed.stats) parsed.stats = {
+        bought: parsed.properties.filter(p => !p.isMac).length,
+        sold: 0,
+        biggest: null
+      };
+      if (parsed.peakNW == null) {
+        parsed.peakNW = netWorthOf(parsed);
+        parsed.peakMonth = parsed.month;
+      }
       reseedIds(parsed);
       return parsed;
     }
@@ -1904,6 +1964,12 @@ function applySale(s, propId, mode, logs, offer) {
     mg.props = mg.props.filter(x => x !== propId);
     if (!mg.props.length) mg.city = null;
   });
+  s.stats = s.stats || {
+    bought: 0,
+    sold: 0,
+    biggest: null
+  };
+  s.stats.sold += 1;
   return true;
 }
 /* what a sale at `price` would put in your pocket, for the offer card */
@@ -2101,8 +2167,16 @@ function App() {
       setLastSaved(new Date());
     } catch (e) {/* storage full or unavailable — fail silently, game still playable */}
   }, [g]);
+  const [runs, setRuns] = useState(loadRuns);
+  // a run is filed the moment it ends; filing is idempotent, so reloading a finished save is harmless
+  useEffect(() => {
+    if (g.dead) setRuns(fileRun(runRecord(g, "died")));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [!!g.dead]);
   const newGame = () => {
-    if (window.confirm("Start a brand new empire? This erases your current save on this device.")) {
+    if (window.confirm("Start a brand new empire? This run is filed under Best Runs, then the current save is erased.")) {
+      // walking away from a live run counts as retiring — but don't file a run that never got going
+      if (!g.dead && (g.month >= 12 || (g.stats && g.stats.bought > 0))) fileRun(runRecord(g, "retired"));
       try {
         localStorage.removeItem(SAVE_KEY);
       } catch (e) {}
@@ -2884,6 +2958,10 @@ function App() {
           }
         });
         const nw = s.cash + s.reserve + (s.escrow ? s.escrow.amount : 0) + s.properties.reduce((a, p) => a + p.value - p.loan.balance, 0) - (s.creditLine && s.creditLine.drawn || 0);
+        if (nw > (s.peakNW || 0)) {
+          s.peakNW = nw;
+          s.peakMonth = m;
+        }
         s.milestones = s.milestones || [];
         while (s.milestones.length < LADDER.length && nw >= LADDER[s.milestones.length].nw) {
           const ri = s.milestones.length,
@@ -3437,6 +3515,16 @@ function App() {
           k: "ach"
         });
       }
+      s.stats = s.stats || {
+        bought: 0,
+        sold: 0,
+        biggest: null
+      };
+      s.stats.bought += 1;
+      if (!s.stats.biggest || d.price > s.stats.biggest.price) s.stats.biggest = {
+        name: d.name,
+        price: d.price
+      };
       let basisReduction = 0;
       if (escrowUsed > 0) {
         s.escrow.amount -= escrowUsed;
@@ -3929,6 +4017,7 @@ function App() {
   }, t.text))), confettiKey > 0 && /*#__PURE__*/React.createElement(Confetti, {
     key: confettiKey
   }), !started && /*#__PURE__*/React.createElement(Splash, {
+    runs: runs,
     onStart: () => setStarted(true)
   }), showCelebration && /*#__PURE__*/React.createElement("div", {
     style: {
@@ -4035,68 +4124,11 @@ function App() {
       border: "none",
       borderRadius: 8
     }
-  }, "KEEP BUILDING ▸"))), g.dead && /*#__PURE__*/React.createElement("div", {
-    style: {
-      position: "fixed",
-      inset: 0,
-      background: "rgba(4,8,6,0.94)",
-      zIndex: 110
-    },
-    className: "flex items-center justify-center p-4"
-  }, /*#__PURE__*/React.createElement("div", {
-    style: {
-      animation: "popIn .6s ease both",
-      background: C.felt2,
-      border: `2px solid ${C.line}`,
-      borderRadius: 16,
-      padding: 32,
-      textAlign: "center",
-      maxWidth: 440
-    }
-  }, /*#__PURE__*/React.createElement("div", {
-    style: {
-      fontSize: 56
-    }
-  }, "🪦"), /*#__PURE__*/React.createElement("div", {
-    className: "disp font-extrabold text-3xl mt-2",
-    style: {
-      color: C.ink
-    }
-  }, "HERE LIES A MOGUL"), /*#__PURE__*/React.createElement("div", {
-    className: "mono text-sm mt-2",
-    style: {
-      color: C.inkDim
-    }
-  }, dateLabel(g.dead.m), " · age ", g.dead.age, " · ", Math.floor(g.dead.m / 12), " years in the game"), /*#__PURE__*/React.createElement("div", {
-    className: "mono text-sm mt-3",
-    style: {
-      color: C.brass
-    }
-  }, "Final net worth: ", fmt(netWorth)), /*#__PURE__*/React.createElement("div", {
-    className: "mono text-xs mt-1",
-    style: {
-      color: C.inkDim
-    }
-  }, g.properties.length, " propert", g.properties.length === 1 ? "y" : "ies", " · ", g.ach.length, "/13 achievements", g.billionHit ? " · DIED A BILLIONAIRE 💎" : g.goalHit ? " · DIED A MOGUL 👑" : ""), /*#__PURE__*/React.createElement("div", {
-    className: "text-xs mt-3",
-    style: {
-      color: C.inkDim
-    }
-  }, g.billionHit ? "You built a billion-dollar empire before the end. It outlives you." : g.goalHit ? "You made it to $100M before the end. The empire outlives you." : "The buildings stand. The loans amortize. Life, however, does not."), /*#__PURE__*/React.createElement("button", {
-    onClick: () => {
-      try {
-        localStorage.removeItem(SAVE_KEY);
-      } catch (e) {}
-      window.location.reload();
-    },
-    className: "disp font-extrabold px-5 py-2 mt-4",
-    style: {
-      background: C.brass,
-      color: "#1A1408",
-      border: "none",
-      borderRadius: 8
-    }
-  }, "🌅 START A NEW LIFE"))), /*#__PURE__*/React.createElement("div", {
+  }, "KEEP BUILDING ▸"))), g.dead && h(DeathScreen, {
+    g,
+    netWorth,
+    runs
+  }), /*#__PURE__*/React.createElement("div", {
     className: "safe-top",
     style: {
       borderBottom: `1px solid ${C.line}`,
@@ -4339,7 +4371,18 @@ function App() {
       border: `1px solid #C9A9E8`,
       borderRadius: 6
     }
-  }, "🧑‍💼 MANAGERS", g.managers.length ? ` (${g.managers.length})` : ""), /*#__PURE__*/React.createElement("button", {
+  }, "🧑‍💼 MANAGERS", g.managers.length ? ` (${g.managers.length})` : ""), h("button", {
+    onClick: () => setModal({
+      type: "runs"
+    }),
+    className: "mono text-xs px-2.5 py-1.5 shrink-0 whitespace-nowrap",
+    style: {
+      background: C.felt3,
+      color: C.gold,
+      border: `1px solid ${C.brassDim}`,
+      borderRadius: 6
+    }
+  }, "🏆 BEST RUNS"), /*#__PURE__*/React.createElement("button", {
     onClick: newGame,
     className: "mono text-xs px-2.5 py-1.5 shrink-0 whitespace-nowrap",
     style: {
@@ -4654,7 +4697,30 @@ function App() {
   }), modal.type === "treasury" && /*#__PURE__*/React.createElement(TreasuryModal, {
     g: g,
     close: () => setModal(null)
-  }), modal.type === "ladder" && h(LadderModal, {
+  }), modal.type === "runs" && h("div", null, h("div", {
+    className: "disp font-extrabold text-2xl",
+    style: {
+      color: C.brass
+    }
+  }, "🏆 BEST RUNS"), h("div", {
+    className: "mono text-xs mt-1 mb-3",
+    style: {
+      color: C.inkDim
+    }
+  }, runs.length ? `Your ten best finishes on this device, by final net worth. This run stands at ${fmt(netWorth)} — it would file at #${runs.filter(r => r.nw > netWorth && r.id !== g.runId).length + 1}.` : "No finished runs yet. A run is filed here when you die, or when you start a new game after at least a year of play."), h(RunsTable, {
+    runs,
+    highlightId: g.runId,
+    limit: 10
+  }), h("button", {
+    onClick: () => setModal(null),
+    className: "mono text-sm px-3 py-2 mt-4",
+    style: {
+      background: C.felt3,
+      color: C.ink,
+      border: `1px solid ${C.line}`,
+      borderRadius: 6
+    }
+  }, "Close")), modal.type === "ladder" && h(LadderModal, {
     g,
     netWorth,
     close: () => setModal(null)
@@ -4753,6 +4819,206 @@ function App() {
 }
 
 /* ============ SUBCOMPONENTS ============ */
+function RunsTable({
+  runs,
+  highlightId,
+  limit = 10
+}) {
+  if (!runs || !runs.length) return null;
+  const cell = {
+    padding: "4px 6px",
+    textAlign: "right",
+    whiteSpace: "nowrap"
+  };
+  return h("table", {
+    className: "mono w-full",
+    style: {
+      fontSize: 11,
+      borderCollapse: "collapse",
+      color: C.ink
+    }
+  }, h("thead", null, h("tr", {
+    style: {
+      color: C.inkDim
+    }
+  }, h("th", {
+    style: {
+      ...cell,
+      textAlign: "left"
+    }
+  }, "#"), h("th", {
+    style: cell
+  }, "NET WORTH"), h("th", {
+    style: cell
+  }, "AGE"), h("th", {
+    style: cell
+  }, "YRS"), h("th", {
+    style: {
+      ...cell,
+      textAlign: "left"
+    }
+  }, "REACHED"))), h("tbody", null, runs.slice(0, limit).map((r, i) => {
+    const me = r.id === highlightId;
+    return h("tr", {
+      key: r.id || i,
+      style: {
+        background: me ? C.felt3 : "transparent",
+        color: me ? C.gold : C.ink,
+        borderTop: `1px solid ${C.line}`
+      }
+    }, h("td", {
+      style: {
+        ...cell,
+        textAlign: "left"
+      }
+    }, i === 0 ? "🥇" : i === 1 ? "🥈" : i === 2 ? "🥉" : i + 1), h("td", {
+      style: {
+        ...cell,
+        fontWeight: 600
+      }
+    }, fmt(r.nw)), h("td", {
+      style: cell
+    }, r.age, r.cause === "died" ? " 🪦" : ""), h("td", {
+      style: cell
+    }, r.years), h("td", {
+      style: {
+        ...cell,
+        textAlign: "left",
+        whiteSpace: "normal"
+      }
+    }, r.title, me ? " ◂ this run" : ""));
+  })));
+}
+function DeathScreen({
+  g,
+  netWorth,
+  runs
+}) {
+  const rec = runRecord(g, "died");
+  const rank = runs.findIndex(r => r.id === g.runId);
+  const rungs = (g.milestones || []).filter(x => x.m != null);
+  const st = g.stats || {};
+  const stat = (label, val, sub) => h("div", {
+    style: {
+      background: C.felt3,
+      borderRadius: 8,
+      padding: "8px 10px",
+      textAlign: "left"
+    }
+  }, h("div", {
+    className: "mono",
+    style: {
+      fontSize: 9,
+      color: C.inkDim,
+      letterSpacing: "0.08em"
+    }
+  }, label), h("div", {
+    className: "disp font-extrabold text-xl",
+    style: {
+      color: C.ink
+    }
+  }, val), sub && h("div", {
+    className: "mono",
+    style: {
+      fontSize: 10,
+      color: C.inkDim
+    }
+  }, sub));
+  return h("div", {
+    style: {
+      position: "fixed",
+      inset: 0,
+      background: "rgba(4,8,6,0.94)",
+      zIndex: 110,
+      overflowY: "auto",
+      WebkitOverflowScrolling: "touch"
+    }
+  }, h("div", {
+    className: "flex justify-center p-4",
+    style: {
+      minHeight: "100%",
+      alignItems: "center"
+    }
+  }, h("div", {
+    style: {
+      animation: "popIn .6s ease both",
+      background: C.felt2,
+      border: `2px solid ${C.line}`,
+      borderRadius: 16,
+      padding: 22,
+      textAlign: "center",
+      maxWidth: 460,
+      width: "100%"
+    }
+  }, h("div", {
+    style: {
+      fontSize: 48
+    }
+  }, "🪦"), h("div", {
+    className: "disp font-extrabold text-3xl mt-1",
+    style: {
+      color: C.ink
+    }
+  }, "HERE LIES A MOGUL"), h("div", {
+    className: "mono text-sm mt-1",
+    style: {
+      color: C.inkDim
+    }
+  }, dateLabel(g.dead.m), " · age ", g.dead.age, " · ", Math.floor(g.dead.m / 12), " years in the game"), h("div", {
+    className: "disp font-extrabold text-lg mt-3",
+    style: {
+      color: C.gold
+    }
+  }, rank === 0 && runs.length > 1 ? "🏆 NEW PERSONAL BEST" : rank === 0 ? "🏆 FIRST RUN ON THE BOARD" : rank > 0 ? `#${rank + 1} OF YOUR ${runs.length} BEST RUNS` : "OUTSIDE YOUR TOP 10"), h("div", {
+    className: "grid grid-cols-2 gap-2 mt-3"
+  }, stat("FINAL NET WORTH", fmt(netWorth)), stat("PEAK NET WORTH", fmt(rec.peak), g.peakMonth != null && rec.peak > netWorth ? dateLabel(g.peakMonth) : null), stat("DEALS", `${st.bought || 0} bought · ${st.sold || 0} sold`, st.biggest ? `biggest: ${st.biggest.name}, ${fmt(st.biggest.price)}` : null), stat("HELD AT THE END", `${g.properties.length} propert${g.properties.length === 1 ? "y" : "ies"}`), stat("LADDER", `${rec.rungs}/${LADDER.length} rungs`, rec.title), stat("ACHIEVEMENTS", `${g.ach.length}/13`)), rungs.length > 0 && h("div", {
+    className: "flex flex-wrap gap-1 justify-center mt-3"
+  }, rungs.map(x => {
+    const r = LADDER.find(y => y.nw === x.nw);
+    return h("span", {
+      key: x.nw,
+      className: "mono",
+      style: {
+        fontSize: 10,
+        color: C.sprout,
+        border: `1px solid ${C.line}`,
+        borderRadius: 4,
+        padding: "2px 6px"
+      }
+    }, r ? r.label : fmt(x.nw), " at ", Math.floor(START_AGE + x.m / 12));
+  })), h("div", {
+    className: "mono text-xs mt-3",
+    style: {
+      color: C.inkDim
+    }
+  }, g.billionHit ? "You built a billion-dollar empire before the end. It outlives you." : g.goalHit ? "You made it to $100M before the end. The empire outlives you." : "The buildings stand. The loans amortize. Life, however, does not."), runs.length > 0 && h("div", {
+    className: "mt-4 text-left"
+  }, h("div", {
+    className: "disp font-extrabold text-sm mb-1",
+    style: {
+      color: C.brass,
+      letterSpacing: "0.08em"
+    }
+  }, "🏆 BEST RUNS"), h(RunsTable, {
+    runs,
+    highlightId: g.runId,
+    limit: 5
+  })), h("button", {
+    onClick: () => {
+      try {
+        localStorage.removeItem(SAVE_KEY);
+      } catch (e) {}
+      window.location.reload();
+    },
+    className: "disp font-extrabold px-5 py-2 mt-4",
+    style: {
+      background: C.brass,
+      color: "#1A1408",
+      border: "none",
+      borderRadius: 8
+    }
+  }, "🌅 START A NEW LIFE"))));
+}
 function LadderModal({
   g,
   netWorth,
@@ -4875,7 +5141,8 @@ function MogulMark() {
   }));
 }
 function Splash({
-  onStart
+  onStart,
+  runs
 }) {
   return /*#__PURE__*/React.createElement("div", {
     style: {
@@ -4925,7 +5192,22 @@ function Splash({
     style: {
       color: "#6E7C6C"
     }
-  }, "A starter deal · Lone Star Fuel & Go + Golden Skewer Grill")));
+  }, "A starter deal · Lone Star Fuel & Go + Golden Skewer Grill"), runs && runs.length > 0 && h("div", {
+    className: "mt-5 text-left",
+    style: {
+      borderTop: `1px solid ${C.line}`,
+      paddingTop: 12
+    }
+  }, h("div", {
+    className: "disp font-extrabold text-sm mb-1",
+    style: {
+      color: C.brass,
+      letterSpacing: "0.08em"
+    }
+  }, "🏆 YOUR BEST RUNS"), h(RunsTable, {
+    runs,
+    limit: 3
+  }))));
 }
 function Confetti() {
   const colors = [C.brass, C.gold, C.sprout, C.flare, "#8FC7D9", C.ink];

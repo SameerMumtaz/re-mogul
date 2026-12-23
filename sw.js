@@ -1,6 +1,6 @@
 // RE Mogul — minimal offline shell cache.
 // Game state itself lives in localStorage (see app's SAVE_KEY), not here.
-const CACHE = "re-mogul-shell-v37";
+const CACHE = "re-mogul-shell-v38";
 const SHELL = ["./", "./index.html", "./manifest.json", "./icon-192.png", "./icon-512.png"];
 
 self.addEventListener("install", (e) => {

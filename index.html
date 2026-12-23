@@ -340,6 +340,7 @@ function loadSave() {
       parsed.properties.forEach(p => {
         if (!p.insurancePlan) p.insurancePlan = "standard";
       });
+      reseedIds(parsed);
       return parsed;
     }
   } catch (e) {/* corrupt save, ignore */}
@@ -1329,7 +1330,31 @@ const DEAL_TYPES = [
 /* ============ UNIFIED EXPENSE EVENTS (base $ per $1M of property value) ============ */
 const OVERRUN_REASONS = ["unpermitted electrical found behind the drywall", "structural steel substitution required by the inspector", "the subcontractor no-showed and the job had to be re-bid", "asbestos abatement required before work could continue", "the city required additional fire suppression", "a supply-chain delay on HVAC units pushed material costs up", "hidden water damage in the subfloor", "the original scope missed a load-bearing wall", "permit revisions after the plan review", "a labor shortage drove subcontractor bids higher mid-project"];
 const EVENT_TYPES = [["Roof repair/replacement", 3500, 9000], ["HVAC service/replacement", 3000, 7000], ["Parking lot / paving", 3500, 8500], ["Storm / casualty damage", 3000, 11000], ["Structural / foundation", 4500, 13000], ["Plumbing / mechanical", 800, 2500], ["Pest control / landscaping / general upkeep", 400, 1500], ["Signage / facade repair", 600, 2200], ["Environmental / underground systems", 2500, 8000]];
+/* Listing counter. It is saved with the game and re-seeded on load (see reseedIds):
+   it used to restart at zero every time the app opened, so new listings reused the
+   numbers of live listings and of owned properties ("deal3" becomes "pdeal3"). */
 let dealSeq = 0;
+function reseedIds(s) {
+  const num = id => {
+    const m = /(\d+)$/.exec(String(id || ""));
+    return m ? parseInt(m[1], 10) : 0;
+  };
+  const props = s.properties || [];
+  const market = s.market || [];
+  dealSeq = Math.max(dealSeq, s.dealSeq || 0, ...props.map(x => num(x.id)), ...market.map(x => num(x.id)));
+  // saves written before the fix can already hold duplicates: the first keeps its ID, later ones get a fresh one
+  const propIds = new Set();
+  props.forEach(x => {
+    if (propIds.has(x.id)) x.id = "pdeal" + ++dealSeq;
+    propIds.add(x.id);
+  });
+  const dealIds = new Set();
+  market.forEach(d => {
+    if (dealIds.has(d.id) || propIds.has("p" + d.id)) d.id = "deal" + ++dealSeq;
+    dealIds.add(d.id);
+  });
+  s.dealSeq = dealSeq;
+}
 const genDeal = (marketRate, capShift = 0, nw = 0, treasury = 0.04, sectorCyc = null) => {
   /* ---- deal flow scales with wealth: brokers only show you what you could plausibly
      close. Ceiling ≈ 3× net worth; 70% of flow clusters in your sweet spot
@@ -1758,7 +1783,10 @@ function App() {
   const [lastSaved, setLastSaved] = useState(null);
   useEffect(() => {
     try {
-      localStorage.setItem(SAVE_KEY, JSON.stringify(g));
+      localStorage.setItem(SAVE_KEY, JSON.stringify({
+        ...g,
+        dealSeq
+      }));
       setLastSaved(new Date());
     } catch (e) {/* storage full or unavailable — fail silently, game still playable */}
   }, [g]);
